@@ -299,10 +299,27 @@ echo "$(date) runner(gnome-shell): fake_logind.py pid=$FAKELOGIND_PID, org.freed
 # the root password in /etc/shadow. The lock is armed ONLY when fake_gdm owns org.gnome.DisplayManager AND root has a
 # real password hash (set with: passwd root, inside the chroot). Otherwise the lock screen stays disabled exactly as
 # before (a lock without a way to answer it would be a lock-out). Power button then locks; auto-lock on idle stays off.
-# Recovery: fake-gdm-recovery (see 00-CURRENT-STATE.md) or the panic chord. Opt-out: /usr/local/etc/no-lock-screen
+# 2026-11-29 lockfix: the password is the only way to unlock; the panic chord still returns to Android.
+# Two shell overlays close the D-Bus unlock bypass: ui/shellDBus.js refuses org.gnome.ScreenSaver.SetActive(false)
+# while locked, and ui/unlockDialog.js unlocks only after the shell's own GDM verifier reports success. Both are copies
+# of one gnome-shell version (LOCKFIX_BASE). If either is missing or the shell version differs, the lock stays
+# disabled: one overlay alone is either a bypass or a lock-out. Opt-out: /usr/local/etc/no-lock-screen
+# Upgrade cleanup: earlier installs shipped a recovery-code unlock. Remove its script and data on every start.
+rm -f /usr/local/bin/fake-gdm-recovery /etc/fake-gdm/recovery /run/fake-gdm/recover /run/fake-gdm/recover.tmp
+rmdir /etc/fake-gdm 2>/dev/null || true
 rm -f /run/fedora-lock-ready
 LOCK_READY=0
-if [ -f /usr/local/bin/fake_gdm.py ] && [ ! -e /usr/local/etc/no-lock-screen ] && grep -q "^$([ "$NR" = 1 ] && echo tab || echo root):[$]" /etc/shadow; then
+LOCKFIX_BASE=50.5
+LOCKFIX_DIR=/usr/local/share/gnome-shell-fixes/ui
+LOCKFIX_OK=0
+if [ -f "$LOCKFIX_DIR/shellDBus.js" ] && [ -f "$LOCKFIX_DIR/unlockDialog.js" ] && \
+	[ "$(env -u LD_PRELOAD -u LD_LIBRARY_PATH gnome-shell --version 2>/dev/null)" = "GNOME Shell $LOCKFIX_BASE" ] && \
+	grep -q "fedora-tab lockfix" "$LOCKFIX_DIR/shellDBus.js" && grep -q "fedora-tab lockfix" "$LOCKFIX_DIR/unlockDialog.js"; then
+	LOCKFIX_OK=1
+else
+	echo "$(date) runner(gnome-shell): lock screen NOT armed: lockfix overlays missing or gnome-shell is not $LOCKFIX_BASE ($(gnome-shell --version 2>&1))" >> /gnome-shell-attempt.log
+fi
+if [ "$LOCKFIX_OK" = 1 ] && [ -f /usr/local/bin/fake_gdm.py ] && [ ! -e /usr/local/etc/no-lock-screen ] && grep -q "^$([ "$NR" = 1 ] && echo tab || echo root):[$]" /etc/shadow; then
 	# respawned if it ever dies: a locked screen must always have its unlock service (audit F4)
 	( while :; do FAKE_GDM_ALLOW_UID=${NR_UID:-} python3 /usr/local/bin/fake_gdm.py >> /fake-gdm.log 2>&1; sleep 1; done ) &
 	for i in $(seq 1 40); do
@@ -313,6 +330,7 @@ if [ -f /usr/local/bin/fake_gdm.py ] && [ ! -e /usr/local/etc/no-lock-screen ] &
 fi
 if [ "$LOCK_READY" = 1 ] && [ -f /usr/local/share/gnome-shell-fixes/misc/loginManager.js ]; then
 	export G_RESOURCE_OVERLAYS="$G_RESOURCE_OVERLAYS:/org/gnome/shell/misc/loginManager.js=/usr/local/share/gnome-shell-fixes/misc/loginManager.js"
+	export G_RESOURCE_OVERLAYS="$G_RESOURCE_OVERLAYS:/org/gnome/shell/ui/shellDBus.js=$LOCKFIX_DIR/shellDBus.js:/org/gnome/shell/ui/unlockDialog.js=$LOCKFIX_DIR/unlockDialog.js"
 	gsettings set org.gnome.desktop.lockdown disable-lock-screen false 2>/dev/null
 	gsettings set org.gnome.desktop.screensaver lock-enabled false 2>/dev/null
 	touch /run/fedora-lock-ready

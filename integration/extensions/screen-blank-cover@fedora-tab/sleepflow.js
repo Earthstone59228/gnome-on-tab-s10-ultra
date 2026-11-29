@@ -243,7 +243,8 @@ function blurLockIn(shield, done) {
 // the blur, unblur. Replaces ScreenShield._continueDeactivate(animate=true); every non-visual step is GNOME 50's.
 function wrappedContinueDeactivate(animate) {
     const flow = this.__ftOwner;
-    // fake_gdm unlocks via ScreenSaver.SetActive(false) = deactivate(false), so 'animate' is not required; only skip
+    // the shell unlocks with deactivate(false) after its GDM verifier succeeds (ui/unlockDialog.js overlay), so
+    // 'animate' is not required; only skip
     // when the screen is dark (nothing to animate) or the lock screen is not up.
     const dark = this._shortLightbox.visible || this._longLightbox.visible;
     if (dark || !flow || flow._destroyed || this._isGreeter ||

@@ -11,20 +11,19 @@ There is no GDM daemon in this chroot, so this stand-in serves exactly that, che
 chroot's /etc/shadow entry for the user (root) through libcrypt — the same check pam_unix would do.
 
 Safety:
-* Only uid 0 may open a channel, only uid 0 may connect to the private server (the shell runs as root).
+* Only uid 0 (or FAKE_GDM_ALLOW_UID, the session uid) may open a channel or connect to the private server.
 * Only "gdm-password"; other services are reported unavailable (no fingerprint/smartcard here).
 * 2 s delay after every failed attempt (pam_faildelay-like); after 5 consecutive failures the next prompt waits
   30 s, doubling up to 5 min. Attempts are logged without the secret.
-* Recovery (owner request): `fake-gdm-recovery set` prints a random 32-digit code ONCE and stores only its scrypt
-  hash in /etc/fake-gdm/recovery (root 0600). Writing the code to /run/fake-gdm/recover (root-only dir) completes
-  the next/current unlock conversation; wrong codes count against the same throttle.
+* 2026-11-29 lockfix: the password is the only way to unlock. The recovery code is gone. This daemon no longer
+  tells the shell to unlock: it only emits VerificationComplete on the shell's private channel, and the shell's
+  ui/unlockDialog.js overlay unlocks itself on that signal. The shell refuses SetActive(false) while locked.
 * The runner enables the lock screen only when this service owns its name AND root has a real password hash, so a
   lock can never be armed without a way to answer it. Panic chord / session end still return to Android, whose own
   lock screen appears after the framework restart.
 """
 import ctypes
 import ctypes.util
-import hashlib
 import hmac
 import os
 import secrets
@@ -156,76 +155,6 @@ class Throttle:
 
 
 THROTTLE = Throttle()
-RECOVERY_HASH = "/etc/fake-gdm/recovery"
-RECOVER_FILE = os.path.join(SOCKET_DIR, "recover")
-_channels = []          # live conversations (for recovery)
-
-
-def shell_unlock(how):
-    """Real GDM finishes an unlock through logind (Manager.UnlockSession -> Session 'Unlock' signal), which does
-    not exist here (the shell keeps LoginManagerDummy). Do what the shell's Unlock handler does:
-    org.gnome.ScreenSaver.SetActive(false) on the shell (screenShield.deactivate). Audit pass A, F1.
-    ASYNC and slightly delayed: the shell answers VerificationComplete with synchronous calls back into this
-    process (e.g. UserVerifier.Cancel via call_cancel_sync), so a blocking call here deadlocked both sides until
-    the 5 s timeout (live session 2026-09-27 17:12)."""
-    def done(bus, res):
-        try:
-            bus.call_finish(res)
-            log(f"screen unlocked ({how})")
-        except GLib.Error as e:
-            log(f"SetActive(false) failed ({how}): {e.message}")
-
-    def go():
-        try:
-            bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
-            bus.call("org.gnome.Shell", "/org/gnome/ScreenSaver", "org.gnome.ScreenSaver", "SetActive",
-                     GLib.Variant("(b)", (False,)), None, Gio.DBusCallFlags.NONE, 10000, None, done)
-        except GLib.Error as e:
-            log(f"session bus unavailable ({how}): {e.message}")
-        return GLib.SOURCE_REMOVE
-    GLib.timeout_add(300, go)
-
-
-def recovery_ok(code):
-    try:
-        with open(RECOVERY_HASH) as f:
-            kind, n, r, p, salt, want = f.read().strip().split("$")
-        if kind != "scrypt":
-            return False
-        got = hashlib.scrypt(code.encode(), salt=bytes.fromhex(salt), n=int(n), r=int(r), p=int(p),
-                             maxmem=64 * 1024 * 1024, dklen=len(want) // 2).hex()
-        return hmac.compare_digest(got, want)
-    except (OSError, ValueError) as e:
-        log(f"recovery check unavailable: {e}")
-        return False
-
-
-def on_recover_file(*_):
-    try:
-        with open(RECOVER_FILE) as f:
-            code = "".join(ch for ch in f.read() if ch.isdigit())
-    except OSError:
-        return
-    if not code:
-        return                      # half-written file: wait for the next event
-    try:
-        os.unlink(RECOVER_FILE)
-    except OSError:
-        pass
-    if THROTTLE.wait_seconds() > 0:
-        log("recovery code ignored: throttled")
-        return
-    if len(code) != 32 or not recovery_ok(code):
-        THROTTLE.failed()
-        log(f"wrong recovery code (consecutive failures {THROTTLE.failures})")
-        return
-    THROTTLE.succeeded()
-    for c in [c for c in _channels if c.active]:
-        c.cancel_timers()
-        c.active = False
-        c.emit("VerificationComplete")
-    shell_unlock("recovery code")
-
 VERIFIER_INFO = Gio.DBusNodeInfo.new_for_xml(VERIFIER_XML).interfaces[0]
 _servers = []   # keep channel servers alive
 
@@ -240,19 +169,15 @@ class Channel:
         self.timers = []
         conn.register_object(SESSION_PATH, VERIFIER_INFO, self.method_call, None, None)
         conn.connect("closed", lambda *_: self.closed())
-        _channels.append(self)
 
     def closed(self):
         self.cancel_timers()
-        if self in _channels:
-            _channels.remove(self)
 
     def complete(self, how):
         self.cancel_timers()
         self.active = False
         log(f"unlock OK for {self.username} ({how})")
-        self.emit("VerificationComplete")
-        shell_unlock(how)
+        self.emit("VerificationComplete")   # the shell unlocks itself on this signal (ui/unlockDialog.js overlay)
 
     def emit(self, name, sig="(s)", args=(SERVICE,)):
         try:
@@ -406,8 +331,10 @@ def manager_call(conn, sender, path, iface, method, params, inv):
             if sender_uid(conn, sender) not in (0, ALLOW_UID):
                 inv.return_dbus_error("org.freedesktop.DBus.Error.AccessDenied", "session owner only")
                 return
-            if shadow_hash(username) is None:   # still open the channel: the recovery code must keep working
-                log(f"warning: {username} has no password set - only the recovery code can unlock")
+            if shadow_hash(username) is None:
+                inv.return_dbus_error("org.freedesktop.DBus.Error.AccessDenied", "no password set for this user")
+                log(f"refused reauthentication channel for {username}: no password set")
+                return
             addr = open_channel(username)
             log(f"reauthentication channel for {username}")
             inv.return_value(GLib.Variant("(s)", (addr,)))
@@ -440,15 +367,6 @@ def main():
 
     os.makedirs(SOCKET_DIR, mode=SOCKET_MODE, exist_ok=True)
     os.chmod(SOCKET_DIR, SOCKET_MODE)
-    mon = Gio.File.new_for_path(SOCKET_DIR).monitor_directory(Gio.FileMonitorFlags.NONE, None)
-    def on_changed(_m, f, _o, ev):
-        # CREATED = the CLI renamed a complete file in; CHANGES_DONE_HINT = a hand-written file was closed.
-        # An empty/half-written read is ignored (not counted), audit pass A F9.
-        if f.get_basename() == "recover" and ev in (Gio.FileMonitorEvent.CREATED,
-                                                    Gio.FileMonitorEvent.CHANGES_DONE_HINT):
-            on_recover_file()
-    mon.connect("changed", on_changed)
-    main.monitor = mon   # keep a reference
     Gio.bus_own_name(Gio.BusType.SYSTEM, BUS_NAME, Gio.BusNameOwnerFlags.NONE, on_bus, on_name, on_lost)
     GLib.MainLoop().run()
 

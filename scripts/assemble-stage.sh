@@ -27,7 +27,7 @@ mkdir -p "$stage/android/data/local/tmp" \
 
 android_files=(
   android-bridge.sh fedora-enter.sh fedora-session-gnome-shell.sh
-  fedora-restore.sh fedora-android-settings.sh fedora-unlock.sh
+  fedora-restore.sh fedora-android-settings.sh
   gnome-switcher.sh input-hide.sh usb-watch.sh
 )
 for name in "${android_files[@]}"; do

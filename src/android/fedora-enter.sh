@@ -59,6 +59,9 @@ fi
 
 echo "access: adb forward tcp:2222 tcp:22 && ssh -p 2222 root@localhost (key auth)"
 
+# Upgrade cleanup (2026-11-29): earlier installs shipped a recovery-code unlock for the GNOME lock screen.
+rm -f "$T/fedora-unlock.sh"
+
 # 4. GNOME switcher (2026-09-27): VOL UP, DOWN, UP, DOWN within 2 s in unlocked Android starts the GNOME session.
 #    Single instance; opt-out: touch /data/local/tmp/no-gnome-switcher
 if [ -f "$T/gnome-switcher.sh" ] && [ ! -e "$T/no-gnome-switcher" ]; then

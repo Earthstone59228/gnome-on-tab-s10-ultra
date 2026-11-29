@@ -66,6 +66,14 @@ The Bluetooth daemon in `src/btd` is staged to `/usr/local/lib/btd`. It needs a 
 
 The unprivileged session (`/usr/local/etc/session-nonroot`) needs the `tab` user (uid 41000, home `/root` with mode 1770 and group 41000), `/usr/bin/setpriv`, and the two D-Bus policy files in `config/dbus`. `tablet-do` runs `/usr/local/libexec/tablet-priv/<action>` through `sudo -n`. That needs a sudoers rule that lets `tab` run exactly those scripts. The rule on the tested tablet is not readable without root, so it is not included; write one that names each script.
 
+## Lock screen
+
+The lock screen is armed only when `fake_gdm.py` owns `org.gnome.DisplayManager`, the session user has a password in `/etc/shadow`, and both lock overlays are installed: `ui/shellDBus.js` and `ui/unlockDialog.js`. Both are copies of GNOME Shell 50.5. The runner checks the shell version and leaves the lock disabled on any other version, because one overlay without the other is either a bypass or a lock-out.
+
+The password is the only way to unlock. Upstream GNOME Shell lets any session-bus process dismiss the lock with `org.gnome.ScreenSaver.SetActive(false)`; the `shellDBus.js` overlay refuses that call while the screen is locked. Real GDM finishes an unlock through logind, which does not exist here. Instead, `unlockDialog.js` unlocks when the shell's own verifier reports success on its private connection to `fake_gdm.py`. If you forget the password, hold both volume keys for three seconds to return to Android, then set a new one with `passwd` inside the chroot.
+
+Upgrading from an earlier install: older builds shipped a recovery-code unlock (`fake-gdm-recovery`, `/etc/fake-gdm/recovery`, `/data/local/tmp/fedora-unlock.sh`). The runner and `fedora-enter.sh` delete these files on every start. Restart the whole session after upgrading (Power Off, then start GNOME again). Log Out restarts only GNOME Shell and keeps the old runner environment.
+
 ## Check and launch
 
 Before launching, check `sh -n` on the Android shell files and `bash -n` on the Fedora shell files. Check that the device copy and host source hashes match, and that `/data/fedora/usr/local/lib/gnome_gbm_shim.so`, `/data/fedora/usr/local/bin/fake_logind.py`, `/data/local/tmp/sfsentinel`, `/data/fedora/usr/local/bin/mastercheck`, and executable `/data/local/tmp/fedora-restore.sh` exist. The launcher checks several of these prerequisites before it stops Android's display service.
