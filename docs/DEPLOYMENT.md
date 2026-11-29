@@ -6,7 +6,7 @@ Read [the architecture](ARCHITECTURE.md) first. It explains which process owns t
 
 ## Prepare the Fedora rootfs
 
-The tested filesystem is Fedora 44 aarch64 at `/data/fedora`, with GNOME Shell 50.4 and Mutter 50.5. It began with Fedora's official aarch64 container-base rootfs. Extract an OCI rootfs layer with its symlinks, file modes, and ownership preserved; the tested first extraction needed a repair pass because Android's toybox tar rejected absolute symlink targets. Verify `/data/fedora/bin/bash`, `/data/fedora/etc/shadow`, and executable `/data/fedora/usr/bin/python3` before building on top of it.
+The tested filesystem is Fedora 44 aarch64 at `/data/fedora`, with GNOME Shell 50.5 and Mutter 50.5. It began with Fedora's official aarch64 container-base rootfs. Extract an OCI rootfs layer with its symlinks, file modes, and ownership preserved; the tested first extraction needed a repair pass because Android's toybox tar rejected absolute symlink targets. Verify `/data/fedora/bin/bash`, `/data/fedora/etc/shadow`, and executable `/data/fedora/usr/bin/python3` before building on top of it.
 
 The runner expects Python 3 and PyGObject, D-Bus, NetworkManager, PipeWire, PulseAudio tools, GStreamer, eudev, GNOME settings daemons, and Xwayland. The exact installed core versions are in [the architecture](ARCHITECTURE.md#tested-package-baseline). The rootfs must also have a writable `/tmp`, a private `/run`, and the bind mounts installed by `fedora-enter.sh`. `dnf` inside the chroot needs `TMPDIR=/tmp` rather than Android's inherited temporary directory.
 
@@ -60,7 +60,11 @@ The stage also includes the tested GLVND vendor JSON and the active input rules.
 
 For GNOME Files (Nautilus), the tested rootfs also changes `/usr/share/applications/org.gnome.Nautilus.desktop`: set `DBusActivatable=false` and set both `Exec` entries to `env LD_PRELOAD=/usr/local/lib/libnautilus_root_shim.so nautilus`. Apply those changes to the Fedora-installed desktop file so its translations and metadata remain intact.
 
-The GNOME resource overlays under `integration/gnome-shell-fixes` are for GNOME Shell 50.4. They replace select JavaScript modules via `G_RESOURCE_OVERLAYS`; a different shell version needs the changes rebased. The `screen-blank@fedora-tab` extension is used for lock and screen blanking without powering off the panel.
+The GNOME resource overlays under `integration/gnome-shell-fixes` replace select JavaScript modules via `G_RESOURCE_OVERLAYS`. Most were written against GNOME Shell 50.4 and run unchanged on the tested 50.5; a different shell version needs the changes rebased. The extensions under `integration/extensions` are staged to `/usr/local/share/gnome-shell/extensions`. `screen-blank-cover@fedora-tab` handles the power key, book cover, lock screen, and blanking without powering off the panel. It supersedes `screen-blank@fedora-tab`.
+
+The Bluetooth daemon in `src/btd` is staged to `/usr/local/lib/btd`. It needs a Python virtual environment at `/opt/btb-venv` with Bumble 0.0.236. It stores bonding keys in `/var/lib/btd/keys.json`, which is device-specific and not part of this repository.
+
+The unprivileged session (`/usr/local/etc/session-nonroot`) needs the `tab` user (uid 41000, home `/root` with mode 1770 and group 41000), `/usr/bin/setpriv`, and the two D-Bus policy files in `config/dbus`. `tablet-do` runs `/usr/local/libexec/tablet-priv/<action>` through `sudo -n`. That needs a sudoers rule that lets `tab` run exactly those scripts. The rule on the tested tablet is not readable without root, so it is not included; write one that names each script.
 
 ## Check and launch
 
@@ -73,7 +77,7 @@ sh /data/local/tmp/fedora-enter.sh
 sh /data/local/tmp/fedora-session-gnome-shell.sh 15
 ```
 
-The argument is a maximum duration in minutes. GNOME Log Out or holding both volume keys for three seconds ends it early. The supervisor calls `fedora-restore.sh` to return the display to Android. The session log is `/data/local/tmp/fedora-session-gnome-shell.log`.
+The argument is a maximum duration in minutes. GNOME Power Off or holding both volume keys for three seconds ends it early. GNOME Log Out starts a fresh GNOME session without returning to Android. The supervisor calls `fedora-restore.sh` to return the display to Android. The session log is `/data/local/tmp/fedora-session-gnome-shell.log`.
 
 ## Known gaps
 

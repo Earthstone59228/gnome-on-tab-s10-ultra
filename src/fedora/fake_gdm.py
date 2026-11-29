@@ -43,6 +43,15 @@ VERSION = "50.3"                       # the libgdm version installed in the chr
 SERVICE = "gdm-password"
 PROMPT = "Password:"
 SOCKET_DIR = "/run/fake-gdm"
+
+# 2026-10-15 non-root session: the runner sets FAKE_GDM_ALLOW_UID to the unprivileged session uid (the shell is no
+# longer uid 0). Unset = the old behaviour (root only). This daemon stays root: it reads /etc/shadow.
+try:
+    ALLOW_UID = int(os.environ.get("FAKE_GDM_ALLOW_UID", ""))
+except ValueError:
+    ALLOW_UID = None
+# SOCKET_DIR must be traversable (not listable/writable) by the session uid to reach the per-channel socket
+SOCKET_MODE = 0o700 if ALLOW_UID is None else 0o711
 SHADOW = "/etc/shadow"
 FAIL_DELAY_S = 2
 LOCKOUT_AFTER = 5
@@ -334,17 +343,22 @@ def root_only_observer():
     obs = Gio.DBusAuthObserver.new()
 
     def authorize(_obs, _stream, creds):
-        return creds is not None and creds.get_unix_user() == 0
+        return creds is not None and creds.get_unix_user() in (0, ALLOW_UID)
     obs.connect("authorize-authenticated-peer", authorize)
     return obs
 
 
 def open_channel(username):
-    os.makedirs(SOCKET_DIR, mode=0o700, exist_ok=True)
-    os.chmod(SOCKET_DIR, 0o700)
+    os.makedirs(SOCKET_DIR, mode=SOCKET_MODE, exist_ok=True)
+    os.chmod(SOCKET_DIR, SOCKET_MODE)
     path = os.path.join(SOCKET_DIR, "reauth-" + secrets.token_hex(8))
     server = Gio.DBusServer.new_sync(f"unix:path={path}", Gio.DBusServerFlags.NONE,
                                      Gio.dbus_generate_guid(), root_only_observer(), None)
+    if ALLOW_UID is not None:
+        try:
+            os.chown(path, ALLOW_UID, -1)   # connect() needs write on the socket; the observer still checks the uid
+        except OSError as e:
+            log(f"chown {path}: {e}")
 
     used = []
 
@@ -389,8 +403,8 @@ def manager_call(conn, sender, path, iface, method, params, inv):
             inv.return_dbus_error("org.freedesktop.DBus.Error.AccessDenied", "no login sessions here")
         elif method == "OpenReauthenticationChannel":
             (username,) = params.unpack()
-            if sender_uid(conn, sender) != 0:
-                inv.return_dbus_error("org.freedesktop.DBus.Error.AccessDenied", "root only")
+            if sender_uid(conn, sender) not in (0, ALLOW_UID):
+                inv.return_dbus_error("org.freedesktop.DBus.Error.AccessDenied", "session owner only")
                 return
             if shadow_hash(username) is None:   # still open the channel: the recovery code must keep working
                 log(f"warning: {username} has no password set - only the recovery code can unlock")
@@ -424,8 +438,8 @@ def main():
         log(f"could not own {name} — exiting")
         sys.exit(1)
 
-    os.makedirs(SOCKET_DIR, mode=0o700, exist_ok=True)
-    os.chmod(SOCKET_DIR, 0o700)
+    os.makedirs(SOCKET_DIR, mode=SOCKET_MODE, exist_ok=True)
+    os.chmod(SOCKET_DIR, SOCKET_MODE)
     mon = Gio.File.new_for_path(SOCKET_DIR).monitor_directory(Gio.FileMonitorFlags.NONE, None)
     def on_changed(_m, f, _o, ev):
         # CREATED = the CLI renamed a complete file in; CHANGES_DONE_HINT = a hand-written file was closed.

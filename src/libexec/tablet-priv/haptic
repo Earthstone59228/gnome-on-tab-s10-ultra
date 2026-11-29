@@ -1,0 +1,14 @@
+#!/usr/bin/python3 -I
+"""Digits-only vibrator duration, clamped to 0..2000ms. No caller conversion yet."""
+import sys
+
+if len(sys.argv) > 2:
+    raise SystemExit("usage: haptic [milliseconds]")
+text = sys.argv[1] if len(sys.argv) == 2 else "30"
+if not text or any(character not in "0123456789" for character in text):
+    raise SystemExit("haptic duration must contain ASCII digits only")
+text = text.lstrip("0") or "0"
+milliseconds = 2000 if len(text) > 4 else min(int(text), 2000)
+if milliseconds:
+    with open("/sys/class/timed_output/vibrator/enable", "w") as stream:
+        stream.write(str(milliseconds) + "\n")

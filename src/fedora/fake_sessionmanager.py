@@ -28,6 +28,7 @@ Env (tests): SESSIONMANAGER_BUS=session is the default and only bus used.
 import itertools
 import os
 import signal
+import subprocess
 import sys
 import time
 
@@ -132,10 +133,44 @@ def gnome_shell_pids():
     return pids
 
 
-def end_session(reason):
-    """Return to Android: stop gnome-shell; the supervisor's normal restore does the rest."""
+# 2026-11-25 (owner request): "Log Out" = fresh GNOME session in place (no trip through Android); "Power Off" = return to
+# Android. The runner restarts gnome-shell when RELOGIN_FLAG exists at its exit. Nothing here can power off the tablet.
+RELOGIN_FLAG = "/tmp/.gnome-relogin"
+
+
+def end_session(reason, relogin=False):
+    """Return to Android (or, relogin=True, restart GNOME in place): stop gnome-shell; the runner/supervisor do the rest."""
     pids = gnome_shell_pids()
-    log("ending session (%s): SIGTERM gnome-shell %s" % (reason, pids))
+    if not pids:
+        return
+    try:
+        result = subprocess.run(
+            ["/usr/bin/python3", "/usr/local/bin/gnome-display-transition.py", "internal-only"],
+            timeout=18, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        log("native output cleanup: %s" % result.stdout.strip())
+        safe = result.returncode == 0
+    except (OSError, subprocess.TimeoutExpired) as error:
+        log("native output cleanup failed: %r" % error)
+        safe = False
+    if not safe:
+        try:
+            with open("/sys/class/switch/hdmi/state") as state:
+                safe = state.read().strip() == "0"
+        except OSError:
+            pass
+    if not safe:
+        log("logout deferred: unplug HDMI; external scanout could not be stopped")
+        try:
+            os.unlink("/tmp/.gnome-dp-exit")   # session continues: re-arm hotplug + LG refresh
+        except OSError:
+            pass
+        return
+    if relogin:
+        try:
+            open(RELOGIN_FLAG, "w").close()
+        except OSError as e:
+            log("relogin flag failed (%r): falling back to ending the session" % (e,))
+    log("%s (%s): SIGTERM gnome-shell %s" % ("log out: restarting GNOME in place" if relogin else "ending session", reason, pids))
     for pid in pids:
         try:
             os.kill(pid, signal.SIGTERM)
@@ -215,10 +250,11 @@ def lock_screen():
         pass
 
 
-def open_end_session_dialog():
+def open_end_session_dialog(kind="logout"):
     if _dialog["open_at"] is not None and time.monotonic() - _dialog["open_at"] < DIALOG_SECONDS + 5:
         return  # already showing
     _dialog["open_at"] = time.monotonic()
+    _dialog["kind"] = kind
 
     def done(conn, res):
         try:
@@ -228,9 +264,9 @@ def open_end_session_dialog():
             _dialog["open_at"] = None
     _conn.call("org.gnome.Shell", "/org/gnome/SessionManager/EndSessionDialog",
                "org.gnome.SessionManager.EndSessionDialog", "Open",
-               GLib.Variant("(uuuao)", (0, 0, DIALOG_SECONDS, [])), None,
+               GLib.Variant("(uuuao)", (1 if kind == "poweroff" else 0, 0, DIALOG_SECONDS, [])), None,
                Gio.DBusCallFlags.NONE, -1, None, done)
-    log("end-session dialog opened (Log Out, %d s; countdown expiry = cancel)" % DIALOG_SECONDS)
+    log("end-session dialog opened (%s, %d s; countdown expiry = cancel)" % ("Power Off -> Android" if kind == "poweroff" else "Log Out -> fresh GNOME", DIALOG_SECONDS))
 
 
 def on_dialog_signal(conn, sender, path, iface, signal_name, params):
@@ -254,7 +290,7 @@ def on_dialog_signal(conn, sender, path, iface, signal_name, params):
                    "org.gnome.SessionManager.EndSessionDialog", "Close", None, None,
                    Gio.DBusCallFlags.NONE, -1, None, None)
         return
-    end_session("%s by the user after %.1f s" % (signal_name, elapsed))
+    end_session("%s by the user after %.1f s" % (signal_name, elapsed), relogin=(signal_name == "ConfirmedLogout"))
 
 
 def on_name_owner_changed(conn, sender, path, iface, signal_name, params):
@@ -328,7 +364,10 @@ def method_call(conn, sender, path, iface, method, params, inv):
             elif method == "SetStatusText":
                 presence["status-text"] = args[0]
             inv.return_value(None)
-        elif method in ("CanShutdown", "CanReboot", "CanSuspend"):
+        elif method == "CanShutdown":
+            # 1 = show GNOME's "Power Off..." entry; Shutdown() only ever returns to Android (never powers off).
+            inv.return_value(GLib.Variant("(u)", (1,)))
+        elif method in ("CanReboot", "CanSuspend"):
             inv.return_value(GLib.Variant("(u)", (0,)))
         elif method == "CanRebootToFirmwareSetup":
             inv.return_value(GLib.Variant("(b)", (False,)))
@@ -338,15 +377,15 @@ def method_call(conn, sender, path, iface, method, params, inv):
             mode = args[0]
             inv.return_value(None)
             if mode == 0:
-                open_end_session_dialog()
-            else:  # 1 = no confirmation, 2 = force (gnome-session semantics)
-                end_session("Logout(mode=%d) from %s" % (mode, sender))
+                open_end_session_dialog("logout")
+            else:  # 1 = no confirmation, 2 = force (gnome-session semantics): log out = fresh GNOME in place
+                end_session("Logout(mode=%d) from %s" % (mode, sender), relogin=True)
         elif method == "Shutdown":
             # shell's own Power Off menu entry: still offers Log Out (deliberate UI action, dialog expected).
             # Hardware power button (sender != shell): black screen on/off (screen-blank extension), no dialog, no text.
             inv.return_value(None)
             if sender_is_shell(sender):
-                open_end_session_dialog()
+                open_end_session_dialog("poweroff")
             else:
                 toggle_screen_blank()
         elif method in ("Reboot", "Suspend", "SetRebootToFirmwareSetup"):

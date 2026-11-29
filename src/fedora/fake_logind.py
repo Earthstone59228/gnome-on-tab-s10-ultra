@@ -58,6 +58,8 @@ import sys
 import gi
 gi.require_version("Gio", "2.0")
 from gi.repository import Gio, GLib
+sys.path.insert(0,"/usr/local/libexec")
+from tablet_logind_p1 import Prototype
 
 BUS_NAME = "org.freedesktop.login1"
 SESSION_ID = "c1"
@@ -172,11 +174,33 @@ def _retry_screen_blank(want):
     return False
 
 
-def on_cover_event(fd, _condition):
+def _drop_cover_watch(fd, why):
+    """audit F15: a cover fd that hit a permanent condition (device removed, EOF, HUP/ERR) must leave the main
+    loop, otherwise it stays permanently ready and spins the loop that also serves D-Bus. Returning False from the
+    GLib callback removes the watch; the fd is closed (which also drops our EVIOCGRAB) and forgotten."""
+    log(f"cover input fd {fd} dropped: {why}")
+    try:
+        held_switch_fds.remove(fd)
+    except ValueError:
+        pass
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+    return False
+
+
+def on_cover_event(fd, condition):
+    if condition & (GLib.IO_HUP | GLib.IO_ERR) and not condition & GLib.IO_IN:
+        return _drop_cover_watch(fd, f"condition {int(condition)}")
     try:
         data = os.read(fd, INPUT_EVENT.size * 16)
-    except OSError:
-        return True
+    except (BlockingIOError, InterruptedError):
+        return True                      # transient: nothing to read right now
+    except OSError as e:
+        return _drop_cover_watch(fd, f"read failed: {e!r}")   # ENODEV etc. are permanent
+    if not data:
+        return _drop_cover_watch(fd, "EOF")
     for off in range(0, len(data) - len(data) % INPUT_EVENT.size, INPUT_EVENT.size):
         _sec, _usec, ev_type, code, value = INPUT_EVENT.unpack_from(data, off)
         if ev_type == EV_SW and code == SW_MACHINE_COVER:
@@ -255,6 +279,17 @@ SESSION_XML = """
       <arg type="u" name="major" direction="in"/>
       <arg type="u" name="minor" direction="in"/>
     </method>
+    <method name="PauseDeviceComplete"><arg type="u" direction="in"/><arg type="u" direction="in"/></method>
+    <signal name="PauseDevice"><arg type="u"/><arg type="u"/><arg type="s"/></signal>
+    <signal name="ResumeDevice"><arg type="u"/><arg type="u"/><arg type="h"/></signal>
+    <method name="P2Begin"><arg type="s" direction="out"/></method>
+    <method name="P2Restore"><arg type="s" direction="in"/></method>
+    <method name="P1Begin"><arg type="s" direction="out"/></method>
+    <method name="P1Drop"><arg type="s" direction="in"/></method>
+    <method name="P1Restore"><arg type="s" direction="in"/></method>
+    <method name="P1Finish"><arg type="s" direction="in"/></method>
+    <method name="P1Status"><arg type="s" direction="out"/></method>
+    <method name="P1Frames"><arg type="s" direction="out"/></method>
     <method name="SetBrightness">
       <arg type="s" name="subsystem" direction="in"/>
       <arg type="s" name="name" direction="in"/>
@@ -282,6 +317,7 @@ def log(msg):
 
 # (major, minor) -> (fd, is_drm_master, grabbed)
 open_devices = {}
+p1 = Prototype(open_devices, log, SESSION_PATH)
 
 
 def evdev_name(fd):
@@ -389,7 +425,7 @@ def session_get_property(_conn, _sender, _path, _iface, name):
     if name == "Seat":
         return GLib.Variant("(so)", (SEAT_ID, SEAT_PATH))
     if name == "Active":
-        return GLib.Variant("b", True)
+        return GLib.Variant("b", p1.active)
     return None
 
 
@@ -397,6 +433,14 @@ def session_get_property(_conn, _sender, _path, _iface, name):
 # from every chroot daemon. Only root (gnome-shell/mutter run as uid 0 here) may use the Session methods, and
 # TakeDevice only hands out DRM (226) and evdev input (13) nodes.
 TAKE_DEVICE_MAJORS = (13, 226)
+
+# 2026-10-15 non-root session: the runner sets FAKE_LOGIND_ALLOW_UID to the unprivileged session uid so gnome-shell/
+# mutter (no longer uid 0) may use the Session methods. Unset = exactly the old root-only behaviour. This daemon
+# itself stays root: it opens the DRM/evdev nodes and hands the fds over, so the compositor needs no device access.
+try:
+    ALLOW_UID = int(os.environ.get("FAKE_LOGIND_ALLOW_UID", ""))
+except ValueError:
+    ALLOW_UID = None
 
 
 def sender_uid(conn, sender):
@@ -414,16 +458,25 @@ def session_method_call(conn, sender, _path, _iface, method, params, invocation)
     except GLib.Error as e:
         invocation.return_dbus_error("org.freedesktop.DBus.Error.AccessDenied", f"cannot identify caller: {e}")
         return
-    if uid != 0:
+    if uid != 0 and uid != ALLOW_UID:
         log(f"refused Session.{method} from uid {uid} ({sender})")
-        invocation.return_dbus_error("org.freedesktop.DBus.Error.AccessDenied", "only root may use this session")
+        invocation.return_dbus_error("org.freedesktop.DBus.Error.AccessDenied", "only the session owner may use this session")
+        return
+
+    if p1.method(sender, method, params, invocation):
         return
 
     if method == "TakeControl":
+        if p1.controller not in (None, sender):
+            dbus_error(invocation, "another session controller exists")
+            return
+        p1.controller = sender
         invocation.return_value(None)
         return
 
     if method == "ReleaseControl":
+        if p1.controller == sender:
+            p1.controller = None
         invocation.return_value(None)
         return
 
@@ -431,6 +484,8 @@ def session_method_call(conn, sender, _path, _iface, method, params, invocation)
         major, minor = params.unpack()
         if major not in TAKE_DEVICE_MAJORS:
             dbus_error(invocation, f"device {major}:{minor} is not a DRM or input device")
+            return
+        if p1.retake((major, minor), invocation):
             return
         dev_path = resolve_device_path(major, minor)
         if dev_path is None:
@@ -502,6 +557,9 @@ def session_method_call(conn, sender, _path, _iface, method, params, invocation)
 
     if method == "ReleaseDevice":
         major, minor = params.unpack()
+        if p1.retain_release((major, minor)):
+            invocation.return_value(None)
+            return
         entry = open_devices.pop((major, minor), None)
         if entry is None:
             invocation.return_value(None)
@@ -672,6 +730,7 @@ def on_rtkit_name_lost(_connection, name):
 
 
 def on_bus_acquired(connection, _name):
+    p1.connection = connection
     manager_info = Gio.DBusNodeInfo.new_for_xml(MANAGER_XML).interfaces[0]
     session_info = Gio.DBusNodeInfo.new_for_xml(SESSION_XML).interfaces[0]
     seat_info = Gio.DBusNodeInfo.new_for_xml(SEAT_XML).interfaces[0]

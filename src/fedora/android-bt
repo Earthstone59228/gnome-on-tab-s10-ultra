@@ -2,10 +2,80 @@
 """android-bt on|off|status — control Android's Bluetooth from the Fedora session (via android-bridge.sh).
 Pair devices in Android (before the session); paired audio devices play GNOME sound through the audio bridge,
 paired keyboards/mice appear in GNOME as ordinary input devices."""
-import os, secrets, sys, time
+import fcntl, os, secrets, subprocess, sys, time
 Q = "/var/lib/android-bridge"
+TABLET_DO = "/usr/local/bin/tablet-do"
+# Phase 3: the queue dir is root-only. None = automatic (go through `tablet-do android-bridge` unless uid 0);
+# True = always through the helper (user-facing entry points set this); False = always direct file-drop.
+# Root daemons that import this module (fake_bluetooth, android_camera_node, android_mic_node) keep the direct path.
+VIA_PRIV = None
+
+BT_VERBS = ("bt-on", "bt-off")
+BT_LOCK = "/run/bt-mode.lock"          # the same lock bt-mode holds for a whole linux/android transition
+BT_GRACE = 22                          # android-bridge.sh: request already picked up runs <= 20 s (sh_cmd) + 1 s poll
+
+
+def btd_running(proc="/proc"):
+    """True if any process runs a btd.py (any copy: /usr/local/lib/btd, /root/tablet-sec-b*, relative)."""
+    for name in os.listdir(proc):
+        if not name.isdigit():
+            continue
+        try:
+            with open(os.path.join(proc, name, "cmdline"), "rb") as stream:
+                argv = stream.read().split(b"\0")
+        except OSError:
+            continue
+        if any(arg == b"btd.py" or arg.endswith(b"/btd.py") for arg in argv):
+            return True
+    return False
+
+
+def bt_guarded(call, timeout, sleep=time.sleep):
+    """Run call(timeout) for bt-on/bt-off only while no bt-mode transition runs and btd is not running.
+    The lock is held through the whole RPC and, after a timeout, BT_GRACE more seconds: a request the Android
+    bridge already picked up cannot be cancelled and must finish before bt-mode may start."""
+    try:
+        fd = os.open(BT_LOCK, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    except OSError:
+        raise RuntimeError("Bluetooth mode lock unavailable")
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            raise RuntimeError("Bluetooth mode switch in progress; try again later")
+        if btd_running():
+            raise RuntimeError("Linux Bluetooth mode is active (btd running); run bt-mode android first")
+        try:
+            return call(max(timeout, 25))
+        except RuntimeError:
+            sleep(BT_GRACE)
+            raise
+    finally:
+        os.close(fd)
+
+def _via_priv():
+    return (os.geteuid() != 0) if VIA_PRIV is None else bool(VIA_PRIV)
+
+def _request_priv(word, timeout):
+    secs = max(1, int(round(timeout)))
+    try:
+        r = subprocess.run([TABLET_DO, "android-bridge", word, str(secs)], stdin=subprocess.DEVNULL,
+                           capture_output=True, text=True, timeout=secs + 10 + (BT_GRACE if word in BT_VERBS else 0))
+    except (OSError, subprocess.SubprocessError) as e:
+        raise RuntimeError("android bridge helper failed: %s" % e)
+    if r.returncode != 0:
+        raise RuntimeError(r.stderr.strip() or "android bridge helper failed")
+    return r.stdout
 
 def request(word, timeout=25):
+    if _via_priv():
+        return _request_priv(word, timeout)       # the root action applies the Bluetooth guard itself
+    if word in BT_VERBS:
+        return bt_guarded(lambda secs: _request_direct(word, secs), timeout)
+    return _request_direct(word, timeout)
+
+
+def _request_direct(word, timeout):
     if not os.path.isdir(Q):
         raise RuntimeError("android bridge not running (start a session through the supervisor)")
     rid = secrets.token_hex(6)
@@ -38,6 +108,7 @@ def status():
     return state, devices
 
 if __name__ == "__main__":
+    VIA_PRIV = True
     cmd = sys.argv[1] if len(sys.argv) > 1 else "status"
     try:
         if cmd in ("on", "off"):

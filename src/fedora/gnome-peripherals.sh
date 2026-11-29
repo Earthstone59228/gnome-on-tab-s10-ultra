@@ -8,10 +8,10 @@
 set -u
 
 export PATH=/usr/local/bin:/usr/bin:/usr/sbin
-export XDG_RUNTIME_DIR=/run/xdg
+[ -e /usr/local/etc/session-nonroot ] || export XDG_RUNTIME_DIR=/run/xdg
+AU=${AU:-}
 export DBUS_SYSTEM_BUS_ADDRESS=unix:path=/run/dbus/system_bus_socket
 LOG=/gnome-peripherals.log
-RUNNER_PID=$PPID   # session runner; setsid-ed helpers below exit when it is gone
 
 mkdir -p "$XDG_RUNTIME_DIR" /run/NetworkManager /var/lib/NetworkManager
 chmod 700 "$XDG_RUNTIME_DIR"
@@ -92,35 +92,15 @@ start_daemon NetworkManager env LD_PRELOAD=/usr/local/lib/wlan_keepup_shim.so /u
 # Keep audio entirely inside the proven Android PulseAudio bridge.  A missing
 # Termux listener is harmless: the resilient parec|pacat loop retries until
 # the user starts its Termux-side helper.
-start_daemon pipewire /usr/bin/pipewire
+start_daemon pipewire $AU /usr/bin/pipewire
 sleep 1
-start_daemon pipewire-pulse /usr/bin/pipewire-pulse
+start_daemon pipewire-pulse $AU /usr/bin/pipewire-pulse
 sleep 1
-start_daemon wireplumber /usr/bin/wireplumber
+start_daemon wireplumber $AU /usr/bin/wireplumber
 # wait for pipewire-pulse to answer instead of a fixed sleep (<= 5 s)
-for _i in 1 2 3 4 5 6 7 8 9 10; do /usr/bin/pactl info >/dev/null 2>&1 && break; sleep 0.5; done
-if /usr/bin/pactl load-module module-null-sink sink_name=bridge \
-    sink_properties=device.description=Bridge >> "$LOG" 2>&1; then
-    /usr/bin/pactl set-default-sink bridge >> "$LOG" 2>&1 || true
-    echo "$(date) bridge sink is GNOME default" >> "$LOG"
-fi
-if [ -x /usr/bin/parec ] && [ -x /usr/bin/pacat ]; then
-    # was append-forever: 694 MB of "Connection refused" by 2026-09-25
-    [ -s /audio-bridge-loop.log ] && mv -f /audio-bridge-loop.log /audio-bridge-loop.log.prev
-    setsid /bin/bash -c '
-        # Back off (1 s -> 16 s) while the Termux listener is absent, so an idle
-        # bridge does not fork parec+pacat every second all session.
-        delay=1
-        while kill -0 '"$RUNNER_PID"' 2>/dev/null; do
-            t0=$(date +%s)
-            /usr/bin/parec -d bridge.monitor --latency-msec=60 |
-                /usr/bin/pacat --server=tcp:127.0.0.1:4713 --latency-msec=60
-            if [ $(( $(date +%s) - t0 )) -ge 10 ]; then delay=1
-            elif [ "$delay" -lt 16 ]; then delay=$((delay * 2)); fi
-            sleep "$delay"
-        done
-    ' >> /audio-bridge-loop.log 2>&1 &
-    echo "$(date) audio bridge retry loop pid=$!" >> "$LOG"
-fi
+for _i in 1 2 3 4 5 6 7 8 9 10; do $AU /usr/bin/pactl info >/dev/null 2>&1 && break; sleep 0.5; done
+$AU /usr/local/bin/tablet-audio-outputs >> "$LOG" 2>&1
+# RUN29: selected physical output, per-device volume and supervised speaker transport.
+setsid $AU /usr/bin/python3 /usr/local/libexec/tablet-event-output-follow.py >> "$LOG" 2>&1 &
 
 echo "$(date) peripheral integration: ready" >> "$LOG"

@@ -1,0 +1,4 @@
+# 2026-11-25 (Claude): read ONLY by the Fedora session's private-namespace udevd (its /dev/input is a private tmpfs).
+# Gamepads (real DualSense + Steam's uinput virtual pad) -> aid_usb(1018) 0660 so the session user (tab, in 1018)
+# can read them. Keyboards/touch/pen are untouched (not ID_INPUT_JOYSTICK). Undo: delete this file.
+SUBSYSTEM=="input", KERNEL=="event*|js*", ENV{ID_INPUT_JOYSTICK}=="1", ENV{ID_INPUT_KEYBOARD}!="1", ENV{ID_INPUT_KEY}!="1", GROUP="1018", MODE="0660"

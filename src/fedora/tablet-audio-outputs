@@ -1,0 +1,15 @@
+#!/usr/bin/python3
+"""Expose the speaker and connected headphones as the only output choices."""
+import json
+import subprocess
+
+def pa(*args):
+    return subprocess.check_output(['/usr/bin/pactl', *args], text=True)
+
+sinks = {s['name'] for s in json.loads(pa('-f', 'json', 'list', 'sinks'))}
+if 'bridge' not in sinks:
+    pa('load-module', 'module-null-sink', 'sink_name=bridge', 'rate=48000', 'channels=2',
+       "sink_properties='device.description=\"Tablet Speaker\" device.icon_name=audio-speakers'")
+if pa('get-default-sink').strip() not in sinks - {'media_audio', 'system_sounds'}:
+    pa('set-default-sink', 'bridge')
+# Volume/mute belong to each device. Never reset them on session startup.

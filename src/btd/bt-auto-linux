@@ -1,0 +1,88 @@
+#!/bin/sh
+# bt-auto-linux — run18-btauto (2026-11-15, owner request): Linux owns Bluetooth automatically in every GNOME session.
+# Started ONCE per session by /root/gnome-shell-session-runner.sh (root, background, after org.gnome.Shell is on the
+# session bus). Gate: /usr/local/etc/bt-auto-linux (absent = nothing happens). Rollback: rm the flag.
+# Session end: fedora-restore.sh already runs `bt-mode android --no-wait` when the snapshot exists (classic BT is
+# switched back on there when it was on before).
+# All the safety checks live in bt-mode (lock, non-HAL holder, stale/leftover snapshot, rollback); this only retries
+# REFUSED/busy (nothing changed) a few times while Android settles, and never forces anything.
+# Exit: 0 linux mode (or btd already running / flag absent), else the last bt-mode rc.
+FLAG=/usr/local/etc/bt-auto-linux
+BTMODE=/usr/local/lib/btd/bt-mode
+LOG=/var/log/bt-auto-linux.log
+TRIES=3
+PAUSE=15
+LINUX_TIMEOUT=240
+ANDROID_TIMEOUT=120
+
+umask 077
+log() { echo "$(date '+%Y-%m-%d %H:%M:%S') bt-auto[$$]: $*" >> "$LOG"; }
+
+[ -e "$FLAG" ] || { log "flag $FLAG absent: nothing to do"; exit 0; }
+[ "$(id -u)" = 0 ] || { log "not root: refusing"; exit 1; }
+[ -x "$BTMODE" ] || { log "$BTMODE missing"; exit 1; }
+# a desktop/hybris environment must never reach bt-mode (it also scrubs LD_* itself)
+unset LD_PRELOAD LD_LIBRARY_PATH
+
+OUT=""
+RC=0
+run() {         # run <timeout> <bt-mode args...>; sets OUT and RC, logs both
+	_t=$1; shift
+	OUT=$(timeout -k 5 "$_t" "$BTMODE" "$@" 2>&1 < /dev/null)
+	RC=$?
+	printf '%s\n' "$OUT" | sed 's/^/    /' >> "$LOG"
+	log "bt-mode $* rc=$RC"
+}
+
+log "session start: switching Bluetooth to Linux mode"
+attempt=1
+remedied=0
+while :; do
+	run "$LINUX_TIMEOUT" linux
+	case "$RC" in
+	0)
+		log "LINUX MODE active (GNOME Bluetooth follows within a few seconds)"
+		exit 0 ;;
+	2)
+		case "$OUT" in
+		*"btd is already running"*)
+			log "btd already running: nothing to do"
+			exit 0 ;;
+		*"snapshot exists"*)
+			# same-boot leftover (an earlier session end did not finish the hand-back): finish it once, normally
+			# (no --force-restore: a HAL holder or a non-HAL holder makes bt-mode refuse, and we stop there)
+			if [ "$remedied" = 0 ]; then
+				remedied=1
+				log "leftover snapshot from this boot: running bt-mode android once first"
+				run "$ANDROID_TIMEOUT" android
+				[ "$RC" = 0 ] && continue
+				log "bt-mode android rc=$RC: leaving it to the owner (sudo $BTMODE status)"
+				exit "$RC"
+			fi
+			log "snapshot still refused after one hand-back: stopping (sudo $BTMODE status)"
+			exit "$RC" ;;
+		*"PREVIOUS BOOT"*)
+			if [ "$remedied" = 0 ]; then
+				remedied=1
+				log "snapshot from a previous boot: restoring it with bt-mode android first"
+				run "$ANDROID_TIMEOUT" android
+				[ "$RC" = 0 ] && continue
+				log "bt-mode android rc=$RC: leaving it to the owner (sudo $BTMODE status)"
+				exit "$RC"
+			fi
+			log "snapshot still refused after one hand-back: stopping (sudo $BTMODE status)"
+			exit "$RC" ;;
+		esac ;;
+	10) ;;                                          # another bt-mode holds the lock: wait and retry
+	*)
+		# 3 = rolled back (Android restored), 8 = rollback failed, 124/137 = timeout: never retry blindly
+		log "linux switch failed rc=$RC: not retrying (see /var/log/bt-mode.log)"
+		exit "$RC" ;;
+	esac
+	if [ "$attempt" -ge "$TRIES" ]; then
+		log "giving up after $attempt attempts (Bluetooth stays with Android)"
+		exit "$RC"
+	fi
+	attempt=$((attempt + 1))
+	sleep "$PAUSE"
+done

@@ -41,7 +41,7 @@ import time
 
 EVIOCGRAB = 0x40044590                      # _IOW('E', 0x90, int) — same constant as fake_logind.py
 NO_FLAG = "/usr/local/etc/no-input-janitor"
-RESCAN_S = float(os.environ.get("JANITOR_RESCAN_S", "2.0"))
+RESCAN_S = float(os.environ.get("JANITOR_RESCAN_S", "10.0"))
 # 0 = auto: wait for the gnome-shell process (input init / TakeDevice pass happens before its main
 # loop starts), then settle, THEN do the initial grab. A fixed override (seconds) exists for smoke
 # tests. Without this wait the janitor would start BEFORE mutter takes the touchscreen/pen/keyboard

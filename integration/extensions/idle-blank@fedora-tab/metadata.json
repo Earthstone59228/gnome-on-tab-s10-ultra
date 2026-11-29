@@ -1,0 +1,12 @@
+{
+  "uuid": "idle-blank@fedora-tab",
+  "name": "Idle blank (Tab S10 Ultra)",
+  "description": "After org.gnome.desktop.session idle-delay seconds without input, show the screen-blank black layer; any key/touch/pointer input removes it. Never touches panel power.",
+  "shell-version": [
+    "50"
+  ],
+  "session-modes": [
+    "user",
+    "unlock-dialog"
+  ]
+}

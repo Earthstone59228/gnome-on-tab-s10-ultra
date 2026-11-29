@@ -1,0 +1,21 @@
+#!/bin/sh
+# Execute only a named root-owned action; actions validate their own arguments.
+export PATH=/usr/bin:/usr/sbin:/bin:/sbin
+if [ "$#" -lt 1 ]; then
+    echo "usage: tablet-do action [arguments]" >&2
+    exit 2
+fi
+action=$1
+shift
+case "$action" in
+    ""|-*|*[!a-z0-9-]*) echo "invalid tablet action" >&2; exit 2 ;;
+esac
+target=/usr/local/libexec/tablet-priv/$action
+if [ -L "$target" ] || [ ! -f "$target" ] || [ ! -x "$target" ]; then
+    echo "unknown tablet action" >&2
+    exit 2
+fi
+if [ "$(/usr/bin/id -u)" -eq 0 ]; then
+    exec "$target" "$@"
+fi
+exec /usr/bin/sudo -n -- "$target" "$@"

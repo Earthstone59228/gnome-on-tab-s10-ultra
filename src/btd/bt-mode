@@ -1,0 +1,822 @@
+#!/opt/btb-venv/bin/python
+"""bt-mode linux|android|status -- switch the MediaTek BT chip between Android and btd.
+
+Runs as root inside the Fedora chroot. Android is reached through the proven
+chroot /proc/1/root + runcon shell route. See REPORT.md for the full contract.
+
+b5: adds an A2DP audio source to btd; after a SIGKILL of btd (no clean shutdown) the orphan PipeWire null sinks are swept
+(env.cleanup_audio, best effort, bounded).
+
+run18-btauto (2026-11-15): `linux` also accepts Android classic Bluetooth ON. It records classic_on=true (and boot_id) in
+the snapshot BEFORE changing anything, turns classic off with `cmd bluetooth_manager disable`, waits for OFF/BLE_ON
+(classic_off_wait, else rollback), re-checks the node holders, then runs the unchanged hold-off. `android` restores the
+hold-off and then turns classic back on (`cmd bluetooth_manager enable`, bounded retries) and, unless --no-wait, waits
+for ON. Snapshots without classic_on keep the old behaviour (classic never touched).
+
+run18-btfix (2026-11-15): `android` with a snapshot DEFERS the Android part when it is called from the session-end hook
+(fedora-restore.sh runs it right before the supervisor restarts zygote: pm/settings then fail with "Can't find service"
+or would be lost with the dying framework) or when the framework is not ready. btd is still stopped at once; a detached
+child (`bt-mode android --deferred --after-ss=<old system_server pid>`, own session, comm bt-mode) waits up to
+framework_wait s for a NEW system_server with boot_completed + package/settings/bluetooth_manager services answering,
+then restores (HAL-only holder accepted: the new framework reopened the node; btd is verified gone), retrying rc 8.
+Interactive use with a ready framework is unchanged.
+
+Exit codes: 0 ok; 2 refused (nothing changed); 3 linux switch failed and was rolled
+back; 4 handed back but Android BLE_ON not observed; 5 btd stopped but no snapshot to
+restore; 6 btd stuck (NOT handed back); 7 node still held (NOT handed back);
+8 linux switch failed and rollback also failed/withheld; 9 deferred restore: framework not ready in time (snapshot
+kept); 10 another bt-mode is running.
+"""
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import signal
+import socket
+import subprocess
+import sys
+import time
+
+PACKAGES = ['com.samsung.android.beaconmanager', 'com.samsung.android.service.aircommand']
+ANDROID = ['/usr/bin/chroot', '/proc/1/root', '/system/bin/timeout', '-k', '1', '5', '/system/bin/runcon',
+           'u:r:shell:s0']
+HAL_MARKERS = ('android.hardware.bluetooth',)
+SCAN_SETTING = 'ble_scan_always_enabled'
+# PackageManager enabled-state ints -> exact restore command
+RESTORE_CMD = {0: 'default-state', 1: 'enable', 2: 'disable', 3: 'disable-user', 4: 'disable-until-used'}
+
+
+class Refused(Exception):
+    """Preconditions not met; nothing was changed."""
+
+
+class Config:
+    def __init__(self, base=None):
+        here = os.path.dirname(os.path.abspath(__file__))
+        self.state_dir = Path('/var/lib/btd')
+        self.lock_path = Path('/run/bt-mode.lock')
+        self.log_path = Path('/var/log/btd.log')
+        self.mode_log = Path('/var/log/bt-mode.log')
+        self.sock = '/run/btd.sock'
+        self.pidfile = Path('/run/btd.pid')
+        self.btd_cmd = ['/opt/btb-venv/bin/python', os.path.join(here, 'btd.py')]
+        self.holdoff_samples = 5
+        self.holdoff_seconds = 20
+        self.btd_ready_seconds = 45
+        self.term_wait = 6.0
+        self.kill_wait = 5.0
+        self.holder_wait = 5.0
+        self.ble_on_wait = 60
+        self.classic_off_wait = 30           # run18-btauto: ON -> OFF/BLE_ON after cmd bluetooth_manager disable
+        self.classic_enable_tries = 3        # run18-btauto: cmd bluetooth_manager enable attempts on restore
+        self.framework_wait = 90             # run18-btfix: deferred restore waits this long for the new framework
+        self.framework_settle = 5            # ... then this long before touching pm/settings
+        self.deferred_tries = 3              # ... restore attempts (rc 8 = pm/settings failed) in the deferred child
+        self.deferred_retry_sleep = 5
+        self.deferred_lock_wait = 30         # the parent holds the lock until it returns
+        self.defer_markers = ('fedora-restore.sh',)
+        for key, value in (base or {}).items():
+            setattr(self, key, value)
+
+    @property
+    def snapshot(self):
+        return self.state_dir / 'android-snapshot.json'
+
+    @property
+    def restored(self):
+        return self.state_dir / 'android-snapshot.json.restored'
+
+    @property
+    def proc_record(self):
+        return self.state_dir / 'btd-proc.json'
+
+
+class RealEnv:
+    """Everything that touches the system; tests replace this whole object."""
+
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.child = None
+
+    sleep = staticmethod(time.sleep)
+    monotonic = staticmethod(time.monotonic)
+
+    def boot_id(self):
+        try:
+            return Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+        except OSError:
+            return None
+
+    def boot_epoch(self):
+        try:
+            return time.time() - float(Path('/proc/uptime').read_text().split()[0])
+        except (OSError, ValueError):
+            return None
+
+    def android(self, args):
+        # Android (bionic) binaries must not inherit the Fedora session's LD_* / library paths: a desktop terminal
+        # exports LD_LIBRARY_PATH/LD_PRELOAD for the hybris stack and bionic then fails with CANNOT LINK EXECUTABLE.
+        env = {key: value for key, value in os.environ.items() if not key.startswith('LD_')}
+        env['PATH'] = '/system/bin:/system/xbin:/usr/bin:/bin'
+        result = subprocess.run(ANDROID + ['/system/bin/' + args[0]] + list(args[1:]), capture_output=True,
+                                text=True, timeout=8, env=env)
+        if result.returncode:
+            raise RuntimeError('%s: rc=%d %s%s' % (args, result.returncode, result.stdout, result.stderr))
+        return result.stdout.strip()
+
+    # ---- run18-btfix: framework readiness / deferral
+    def system_server_pid(self):
+        for proc in Path('/proc').iterdir():
+            if proc.name.isdecimal():
+                try:
+                    if proc.joinpath('comm').read_text().strip() == 'system_server':
+                        return int(proc.name)
+                except OSError:
+                    continue
+        return None
+
+    def framework_ready(self):
+        """None if ready, else a short reason. Never raises."""
+        try:
+            if self.android(['getprop', 'sys.boot_completed']) != '1':
+                return 'sys.boot_completed != 1'
+            for service in ('package', 'settings', 'bluetooth_manager'):
+                if 'not found' in self.android(['service', 'check', service]):
+                    return 'service %s not found' % service
+        except Exception as error:                   # noqa: BLE001
+            return 'probe failed: %s' % (str(error).strip()[:120],)
+        return None
+
+    def caller_chain(self, depth=8):
+        """cmdlines of our ancestors (parent first), best effort."""
+        out, pid = [], os.getppid()
+        for _ in range(depth):
+            if pid <= 1:
+                break
+            try:
+                out.append(Path('/proc/%d/cmdline' % pid).read_bytes().replace(b'\0', b' ').decode('utf-8', 'replace'))
+                status = Path('/proc/%d/status' % pid).read_text()
+                pid = int(re.search(r'^PPid:\s+(\d+)', status, re.M).group(1))
+            except (OSError, AttributeError, ValueError):
+                break
+        return out
+
+    def spawn_deferred(self, args):
+        """Detached `bt-mode <args>`: own session, stdin/stdout /dev/null, stderr appended to the mode log. Exec'd by its
+        own path so its comm is bt-mode (the supervisor's chroot sweeps kill python3 by name)."""
+        clean = {key: value for key, value in os.environ.items() if not key.startswith('LD_')}
+        fd = os.open(self.cfg.mode_log, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_CLOEXEC, 0o600)
+        try:
+            child = subprocess.Popen([os.path.abspath(__file__)] + list(args), start_new_session=True,
+                                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=fd, close_fds=True,
+                                     env=clean)
+        finally:
+            os.close(fd)
+        return child.pid
+
+    def inventory(self):
+        holders, threads = [], []
+        for proc in Path('/proc').iterdir():
+            if not proc.name.isdecimal():
+                continue
+            try:
+                if proc.joinpath('comm').read_text().startswith('btmtk_uart_tx'):
+                    threads.append(int(proc.name))
+                for fd in proc.joinpath('fd').iterdir():
+                    try:
+                        if os.readlink(fd).endswith('/dev/stpbt'):
+                            holders.append(int(proc.name))
+                    except (FileNotFoundError, ProcessLookupError, PermissionError):
+                        continue
+            except (FileNotFoundError, ProcessLookupError, PermissionError):
+                continue
+        return {'holders': sorted(set(holders)), 'tx': threads}
+
+    def holder_desc(self, pid):
+        """cmdline + exe text of a holder, for HAL recognition."""
+        text = ''
+        try:
+            text += Path('/proc/%d/cmdline' % pid).read_bytes().replace(b'\0', b' ').decode('utf-8', 'replace')
+        except OSError:
+            pass
+        try:
+            text += ' ' + os.readlink('/proc/%d/exe' % pid)
+        except OSError:
+            pass
+        return text.strip()
+
+    def identity(self, pid):
+        """None if no such process; else {pid,start_ticks,state,cmdline}."""
+        try:
+            fields = Path('/proc/%d/stat' % pid).read_text().rsplit(')', 1)[1].split()
+            cmd = Path('/proc/%d/cmdline' % pid).read_bytes().replace(b'\0', b' ').decode('utf-8', 'replace')
+        except (FileNotFoundError, ProcessLookupError):
+            return None
+        return {'pid': pid, 'start_ticks': int(fields[19]), 'state': fields[0], 'cmdline': cmd}
+
+    def signal(self, pid, sig):
+        os.kill(pid, sig)
+
+    def cleanup_audio(self):
+        """Best effort, bounded: remove null sinks a SIGKILLed btd could not unload."""
+        try:
+            subprocess.run([self.cfg.btd_cmd[0], os.path.join(os.path.dirname(self.cfg.btd_cmd[1]), 'btd_a2dp.py'),
+                            'cleanup'], timeout=15, capture_output=True, stdin=subprocess.DEVNULL)
+        except Exception:                                # noqa: BLE001
+            pass
+
+    def reap(self):
+        if self.child is not None:
+            self.child.poll()
+
+    def spawn_btd(self):
+        self.cfg.log_path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(self.cfg.log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_CLOEXEC, 0o600)
+        try:
+            clean = {key: value for key, value in os.environ.items() if not key.startswith('LD_')}
+            self.child = subprocess.Popen(self.cfg.btd_cmd, start_new_session=True, stdin=subprocess.DEVNULL, env=clean,
+                                          stdout=fd, stderr=subprocess.STDOUT, close_fds=True)
+        finally:
+            os.close(fd)
+        return self.child.pid
+
+    def btd_status(self):
+        """btd status dict via control socket, or None."""
+        probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        probe.settimeout(2)
+        try:
+            probe.connect(self.cfg.sock)
+            probe.sendall(b'{"id":1,"cmd":"status"}\n')
+            data = b''
+            while not data.endswith(b'\n'):
+                chunk = probe.recv(65536)
+                if not chunk:
+                    break
+                data += chunk
+            reply = json.loads(data)
+            return reply.get('status') if reply.get('ok') else None
+        except (OSError, ValueError):
+            return None
+        finally:
+            probe.close()
+
+
+class Mode:
+    def __init__(self, env, cfg, out=print):
+        self.env, self.cfg, self.out = env, cfg, out
+        self.btd_spawned = False             # True once this run started btd (it may have opened the node)
+
+    def say(self, text):
+        self.out(text)
+        try:
+            with open(self.cfg.mode_log, 'a') as log:
+                log.write('%s %s\n' % (time.strftime('%Y-%m-%d %H:%M:%S'), text))
+        except OSError:
+            pass
+
+    # ------------------------------------------------------------ stale (previous-boot) snapshot
+    def snapshot_stale(self, snap=None):
+        """True when the snapshot was written during an earlier boot. Android's hold-off (pm disable-user, scan=0)
+        persists across reboots but the btd that justified it does not, so such a snapshot is an ORPHAN: the only record
+        of the pre-hold-off state, never proof that Linux mode is active."""
+        boot_id = getattr(self.env, 'boot_id', lambda: None)()
+        epoch = getattr(self.env, 'boot_epoch', lambda: None)()
+        try:
+            snap = snap if snap is not None else json.loads(self.cfg.snapshot.read_text())
+        except (OSError, ValueError):
+            return False
+        if snap.get('boot_id') and boot_id:
+            return snap['boot_id'] != boot_id
+        if epoch is not None and isinstance(snap.get('time'), (int, float)):      # legacy snapshot without boot_id
+            return snap['time'] < epoch - 5
+        return False
+
+    # ------------------------------------------------------------ android queries
+    def manager_state(self):
+        text = self.env.android(['dumpsys', 'bluetooth_manager'])
+        found = re.search(r'^  state: (\S+)', text, re.M)
+        if not found:
+            raise RuntimeError('no bluetooth_manager state')
+        return found.group(1)
+
+    def package_state(self, package):
+        text = self.env.android(['dumpsys', 'package', package])
+        user = re.search(r'^\s+User 0: ceDataInode=\d+.*?\binstalled=(\w+).*?\benabled=(\d)', text, re.M)
+        if not user:
+            raise Refused('cannot parse enabled state of %s from dumpsys package' % package)
+        flags = re.search(r'^\s+pkgFlags=\[(.*?)\]', text, re.M)
+        return {'installed': user.group(1) == 'true', 'enabled_state': int(user.group(2)),
+                'pkg_flags': flags.group(1).strip() if flags else None}
+
+    def package_lists(self):
+        enabled = set(re.findall(r'package:(\S+)', self.env.android(['pm', 'list', 'packages', '-e', '--user', '0'])))
+        disabled = set(re.findall(r'package:(\S+)', self.env.android(['pm', 'list', 'packages', '-d', '--user', '0'])))
+        return enabled, disabled
+
+    def is_hal(self, pid):
+        text = self.env.holder_desc(pid)
+        return any(marker in text for marker in HAL_MARKERS)
+
+    # ------------------------------------------------------------ btd process
+    def read_proc_record(self):
+        for path in (self.cfg.proc_record, self.cfg.pidfile):
+            try:
+                record = json.loads(Path(path).read_text())
+                if isinstance(record.get('pid'), int) and isinstance(record.get('start_ticks'), int):
+                    return record
+            except (OSError, ValueError):
+                continue
+        return None
+
+    def btd_identity(self):
+        """Identity of OUR btd if alive (pid + start ticks + cmdline all match), else None.
+        A zombie counts as gone (its fds are closed)."""
+        record = self.read_proc_record()
+        if record is None:
+            return None
+        self.env.reap()
+        ident = self.env.identity(record['pid'])
+        if ident is None or ident['state'] == 'Z':
+            return None
+        if ident['start_ticks'] != record['start_ticks'] or 'btd.py' not in ident['cmdline']:
+            return None                      # PID reused / not ours: never signalled
+        return ident
+
+    def stop_btd(self):
+        """'gone' or 'stuck'. SIGTERM, wait, SIGKILL only our verified pid."""
+        ident = self.btd_identity()
+        if ident is None:
+            return 'gone'
+        pid = ident['pid']
+        self.say('stopping btd pid %d (SIGTERM)' % pid)
+        self.env.signal(pid, signal.SIGTERM)
+        killed = False
+        for phase, wait, sig in (('term', self.cfg.term_wait, None), ('kill', self.cfg.kill_wait, signal.SIGKILL)):
+            if sig is not None:
+                ident = self.btd_identity()          # re-verify before the only SIGKILL
+                if ident is None:
+                    break
+                self.say('btd did not exit in %.0f s; SIGKILL pid %d' % (self.cfg.term_wait, pid))
+                self.env.signal(pid, sig)
+                killed = True
+            until = self.env.monotonic() + wait
+            while self.env.monotonic() < until:
+                if self.btd_identity() is None:
+                    if killed:
+                        getattr(self.env, 'cleanup_audio', lambda: None)()
+                    return 'gone'
+                self.env.sleep(0.2)
+        if self.btd_identity() is None:
+            return 'gone'
+        return 'stuck'
+
+    def wait_no_holder(self):
+        until = self.env.monotonic() + self.cfg.holder_wait
+        while True:
+            inv = self.env.inventory()
+            if not inv['holders']:
+                return inv
+            if self.env.monotonic() >= until:
+                return inv
+            self.env.sleep(0.5)
+
+    # ------------------------------------------------------------ restore
+    def restore(self, snap, wait_ble_on=True):
+        """Idempotent restore from snapshot. Returns True if Android BLE state verified."""
+        for package, info in snap['packages'].items():
+            verb = RESTORE_CMD[info['enabled_state']]
+            self.say('restore %s -> %s (enabled=%d)' % (package, verb, info['enabled_state']))
+            self.env.android(['pm', verb, '--user', '0', package])
+        value = snap['ble_scan_always_enabled']
+        if value in (None, 'null', ''):
+            self.env.android(['settings', 'delete', 'global', SCAN_SETTING])
+        else:
+            self.env.android(['settings', 'put', 'global', SCAN_SETTING, str(value)])
+        self.say('restored %s=%s' % (SCAN_SETTING, value))
+        classic = snap.get('classic_on') is True
+        now = self.env.android(['settings', 'get', 'global', 'bluetooth_on'])
+        if not classic and now != snap['bluetooth_on']:
+            self.say('WARNING bluetooth_on is %s, snapshot %s; NOT touching it' % (now, snap['bluetooth_on']))
+        for package, info in snap['packages'].items():
+            state = self.package_state(package)['enabled_state']
+            if state != info['enabled_state']:
+                raise RuntimeError('%s enabled=%d after restore, wanted %d' % (package, state, info['enabled_state']))
+        # package state verified; the snapshot is consumed only once the above succeeded
+        try:
+            os.replace(self.cfg.snapshot, self.cfg.restored)
+        except FileNotFoundError:
+            pass
+        enabled_ok = True
+        if classic:
+            enabled_ok = self.enable_classic(now)
+        if not enabled_ok:
+            return False
+        if not wait_ble_on:
+            return None
+        if classic:
+            expect = {'ON'}
+        else:
+            expect = {'BLE_ON'} if snap.get('manager_state') == 'BLE_ON' else {'OFF', 'BLE_ON'}
+        until = self.env.monotonic() + self.cfg.ble_on_wait
+        state = None
+        while self.env.monotonic() < until:
+            state = self.manager_state()
+            if state in expect:
+                self.say('Android bluetooth_manager state %s' % state)
+                return True
+            self.env.sleep(1)
+        self.say('Android did not reach %s within %d s (last %s)' % ('/'.join(sorted(expect)), self.cfg.ble_on_wait,
+                                                                    state))
+        return False
+
+    def enable_classic(self, now):
+        """run18-btauto: the snapshot recorded Android classic BT ON; turn it back on after the hold-off restore.
+        The snapshot is already consumed (package state is the part that must never be lost); a failure here only
+        leaves Android BT off (owner can switch it on in Android) and is reported (exit 4)."""
+        if now == '1':
+            self.say('Android classic Bluetooth already on (bluetooth_on=1)')
+            return True
+        for attempt in range(1, self.cfg.classic_enable_tries + 1):
+            try:
+                self.env.android(['cmd', 'bluetooth_manager', 'enable'])
+                self.say('Android classic Bluetooth re-enabled (was ON before linux mode)')
+                return True
+            except Exception as error:                   # noqa: BLE001
+                self.say('cmd bluetooth_manager enable attempt %d failed: %s' % (attempt, error))
+                if attempt < self.cfg.classic_enable_tries:
+                    self.env.sleep(2)
+        self.say('WARNING Android classic Bluetooth NOT re-enabled: switch it on in Android')
+        return False
+
+    # ------------------------------------------------------------ linux
+    def linux(self):
+        cfg, env = self.cfg, self.env
+        if cfg.snapshot.exists():
+            if self.snapshot_stale():
+                raise Refused('snapshot from a PREVIOUS BOOT (Android hold-off may still be applied): run bt-mode android '
+                              'first to restore it (the snapshot is kept until then)')
+            raise Refused('snapshot exists: already in linux mode or an unfinished switch (run bt-mode android)')
+        if self.btd_identity() is not None:
+            raise Refused('btd is already running')
+        state = self.manager_state()
+        if state not in ('BLE_ON', 'OFF', 'ON'):
+            raise Refused('Android bluetooth_manager state is %s (need ON, BLE_ON or OFF; retry when settled)' % state)
+        classic_on = state == 'ON'
+        inv = env.inventory()
+        foreign = [pid for pid in inv['holders'] if not self.is_hal(pid)]
+        if foreign:
+            raise Refused('node held by non-HAL process(es) %s' % foreign)
+        classic = env.android(['settings', 'get', 'global', 'bluetooth_on'])
+        if not classic_on and classic != '0':
+            raise Refused('bluetooth_on=%s but manager state %s (inconsistent; classic BT must be ON or off)' % (classic, state))
+        scan = env.android(['settings', 'get', 'global', SCAN_SETTING])
+        enabled, disabled = self.package_lists()
+        packages = {}
+        for package in PACKAGES:
+            if package not in enabled and package not in disabled:
+                raise Refused('%s is not installed for user 0' % package)
+            info = self.package_state(package)
+            if not info['installed']:
+                raise Refused('%s not installed for user 0' % package)
+            info['listed'] = 'enabled' if package in enabled else 'disabled'
+            packages[package] = info
+        snap = {'time': time.time(), 'boot_id': getattr(env, 'boot_id', lambda: None)(), 'ble_scan_always_enabled': None if scan in ('null', '') else scan,
+                'bluetooth_on': classic, 'manager_state': state, 'classic_on': classic_on, 'holders': inv['holders'],
+                'packages': packages}
+        cfg.state_dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(cfg.state_dir, 0o700)
+        tmp = cfg.snapshot.with_name(cfg.snapshot.name + '.tmp')
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, 'w') as output:
+            output.write(json.dumps(snap, indent=2) + '\n')
+            output.flush()
+            os.fsync(output.fileno())
+        os.replace(tmp, cfg.snapshot)
+        self.say('snapshot saved: %s%s' % (cfg.snapshot, ' (Android classic BT was ON)' if classic_on else ''))
+        try:
+            if classic_on:
+                self.disable_classic()
+            self.apply_holdoff()
+            self.wait_stable()
+            self.start_btd()
+        except Exception as error:                   # noqa: BLE001
+            self.say('linux switch failed: %s' % (error,))
+            return self.rollback()
+        self.say('LINUX MODE ready: use btctl status|scan|list; return with bt-mode android')
+        return 0
+
+    def disable_classic(self):
+        """run18-btauto: Android classic BT is ON (recorded in the snapshot). Turn it off cleanly and wait until the
+        manager leaves ON (OFF or BLE_ON); any failure raises, and linux() rolls back (restore turns classic on again)."""
+        env, cfg = self.env, self.cfg
+        self.say('Android classic Bluetooth is ON: turning it off (bt-mode android turns it back on)')
+        env.android(['cmd', 'bluetooth_manager', 'disable'])
+        until = env.monotonic() + cfg.classic_off_wait
+        state = None
+        while env.monotonic() < until:
+            state = self.manager_state()
+            if state in ('OFF', 'BLE_ON'):
+                break
+            env.sleep(1)
+        else:
+            raise RuntimeError('Android Bluetooth did not leave ON within %d s (last %s)' % (cfg.classic_off_wait, state))
+        foreign = [pid for pid in env.inventory()['holders'] if not self.is_hal(pid)]
+        if foreign:
+            raise RuntimeError('node held by non-HAL process(es) %s after classic off' % foreign)
+        self.say('Android classic Bluetooth off (manager state %s)' % state)
+
+    def apply_holdoff(self):
+        env = self.env
+        for package in PACKAGES:
+            env.android(['pm', 'disable-user', '--user', '0', package])
+        _, disabled = self.package_lists()
+        missing = [p for p in PACKAGES if p not in disabled]
+        if missing:
+            raise RuntimeError('disable-user did not take effect for %s' % missing)
+        env.android(['settings', 'put', 'global', SCAN_SETTING, '0'])
+        env.android(['cmd', 'bluetooth_manager', 'disable'])
+        self.say('hold-off applied')
+
+    def wait_stable(self):
+        cfg, env = self.cfg, self.env
+        stable = 0
+        until = env.monotonic() + cfg.holdoff_seconds
+        while env.monotonic() < until:
+            state = self.manager_state()
+            inv = env.inventory()
+            stable = stable + 1 if state == 'OFF' and not inv['holders'] and not inv['tx'] else 0
+            if stable >= cfg.holdoff_samples:
+                self.say('hold-off stable (%d consecutive OFF/no-holder/no-tx samples)' % stable)
+                return
+            env.sleep(1)
+        raise RuntimeError('hold-off not stable within %d s; node NOT opened' % cfg.holdoff_seconds)
+
+    def start_btd(self):
+        cfg, env = self.cfg, self.env
+        self.btd_spawned = True
+        pid = env.spawn_btd()
+        ident = env.identity(pid)
+        if ident is not None:
+            record = {'pid': pid, 'start_ticks': ident['start_ticks']}
+            cfg.proc_record.write_text(json.dumps(record))
+        self.say('btd started pid %d, log %s' % (pid, cfg.log_path))
+        until = env.monotonic() + cfg.btd_ready_seconds
+        while env.monotonic() < until:
+            status = env.btd_status()
+            if status and status.get('ready'):
+                self.say('btd ready: address %s info %s' % (status.get('address'), json.dumps(status.get('address_info'))))
+                return
+            if self.btd_identity() is None:
+                raise RuntimeError('btd exited before ready (see %s)' % cfg.log_path)
+            env.sleep(0.5)
+        raise RuntimeError('btd not ready within %d s' % cfg.btd_ready_seconds)
+
+    def rollback(self):
+        result = self.android_mode(wait_ble_on=True, rolling_back=True)
+        return 3 if result == 0 else 8
+
+    # ------------------------------------------------------------ android
+    def defer_reason(self):
+        """run18-btfix: why the Android part must wait for a (new) framework, or None."""
+        env = self.env
+        for line in getattr(env, 'caller_chain', lambda: [])():
+            for marker in self.cfg.defer_markers:
+                if marker in line:
+                    return 'called from %s (zygote restart follows)' % marker
+        why = getattr(env, 'framework_ready', lambda: None)()
+        if why:
+            return 'Android framework not ready (%s)' % why
+        return None
+
+    def defer(self, why, force_restore):
+        ss = getattr(self.env, 'system_server_pid', lambda: None)() or 0
+        args = ['android', '--deferred', '--after-ss=%d' % ss] + (['--force-restore'] if force_restore else [])
+        try:
+            pid = self.env.spawn_deferred(args)
+        except Exception as error:                   # noqa: BLE001
+            self.say('could not detach the deferred restore (%s); restoring now' % (error,))
+            return None
+        self.say('restore deferred: %s; detached pid %d restores after the framework is back (<= %d s, log %s)'
+                 % (why, pid, self.cfg.framework_wait, self.cfg.mode_log))
+        return 0
+
+    def wait_framework(self, after_ss):
+        """True once a framework newer than system_server `after_ss` (0 = any) answers twice in a row, bounded."""
+        env, cfg = self.env, self.cfg
+        until = env.monotonic() + cfg.framework_wait
+        good, why, ss = 0, 'not probed', None
+        while env.monotonic() < until:
+            ss = getattr(env, 'system_server_pid', lambda: None)()
+            if after_ss and (ss is None or ss == after_ss):
+                why, good = 'waiting for a new system_server (old %d, now %s)' % (after_ss, ss), 0
+            else:
+                why = getattr(env, 'framework_ready', lambda: None)()
+                good = good + 1 if why is None else 0
+                if good >= 2:
+                    self.say('Android framework ready (system_server %s)' % ss)
+                    env.sleep(cfg.framework_settle)
+                    return True
+            env.sleep(2)
+        if after_ss and ss == after_ss and getattr(env, 'framework_ready', lambda: None)() is None:
+            self.say('no framework restart seen within %d s, but the framework answers: restoring' % cfg.framework_wait)
+            return True
+        self.say('Android framework not ready within %d s (%s)' % (cfg.framework_wait, why))
+        return False
+
+    def android_deferred(self, after_ss, force_restore=False):
+        cfg = self.cfg
+        self.say('deferred restore started (pid %d, old system_server %s)' % (os.getpid(), after_ss or 'none'))
+        if not cfg.snapshot.exists():
+            self.say('deferred restore: snapshot already gone (restored by someone else); nothing to do')
+            return 0
+        if not self.wait_framework(after_ss):
+            self.say('deferred restore NOT done: snapshot kept; run bt-mode android when Android is up')
+            return 9
+        rc = 8
+        for attempt in range(1, cfg.deferred_tries + 1):
+            rc = self.android_mode(wait_ble_on=True, force_restore=force_restore, deferred=True)
+            if rc != 8 or attempt == cfg.deferred_tries:
+                break
+            self.say('deferred restore attempt %d failed (rc 8); retrying in %d s' % (attempt, cfg.deferred_retry_sleep))
+            self.env.sleep(cfg.deferred_retry_sleep)
+            self.wait_framework(0)
+        self.say('deferred restore finished rc=%d' % rc)
+        return rc
+
+    def android_mode(self, wait_ble_on=True, force_restore=False, rolling_back=False, deferred=False):
+        cfg = self.cfg
+        have_snapshot = cfg.snapshot.exists()
+        was_alive = self.btd_identity() is not None
+        if have_snapshot and not was_alive and not rolling_back and self.snapshot_stale():
+            # a btd of an earlier boot cannot be alive; the HAL holding the node is just Android running again
+            self.say('snapshot is from a previous boot: restoring the Android hold-off it recorded (HAL-only holder accepted)')
+            force_restore = True
+        if self.stop_btd() == 'stuck':
+            ident = self.btd_identity()
+            self.say('btd (pid %s, state %s) is STUCK and still holds the node. NOT handing back to Android. '
+                     'Do not kill uart_launcher or the BT HAL; this needs investigation/reboot decision.'
+                     % (ident and ident['pid'], ident and ident['state']))
+            return 6
+        if not have_snapshot and not was_alive:
+            try:
+                cfg.proc_record.unlink()          # stale record of a long-dead btd
+            except FileNotFoundError:
+                pass
+            inv = self.env.inventory()
+            self.say('already in Android mode (no snapshot, no btd); holders=%s' % inv['holders'])
+            return 0
+        if have_snapshot and not rolling_back and not deferred:
+            why = self.defer_reason()
+            if why:
+                result = self.defer(why, force_restore)
+                if result is not None:
+                    return result
+        # When rolling back before btd ever existed, the node was never ours: a HAL holder is just
+        # Android still running, so there is nothing to wait for.
+        skip_holders = rolling_back and not self.btd_spawned
+        inv = self.env.inventory() if skip_holders else self.wait_no_holder()
+        if inv['holders'] and not skip_holders:
+            hal_only = all(self.is_hal(pid) for pid in inv['holders'])
+            if deferred and hal_only and not force_restore:
+                # run18-btfix: btd is verified gone (stop_btd above) and the restarted framework reopened the node
+                self.say('HAL holds the node again after the framework restart (btd gone): restoring')
+                force_restore = True
+            elif not (force_restore and hal_only):
+                self.say('node still held by %s; NOT restoring Android%s' % (
+                    inv['holders'], ' (use --force-restore if only the HAL holds it)' if hal_only else ''))
+                return 7
+            else:
+                self.say('WARNING: HAL already holds the node; restoring because --force-restore')
+        if not have_snapshot:
+            self.say('btd stopped but %s is missing: Android hold-off NOT restored automatically' % cfg.snapshot)
+            return 5
+        snap = json.loads(cfg.snapshot.read_text())
+        try:
+            ok = self.restore(snap, wait_ble_on=wait_ble_on)
+        except Exception as error:                   # noqa: BLE001
+            self.say('restore failed: %s (snapshot kept; rerun bt-mode android)' % (error,))
+            return 8
+        for path in (cfg.proc_record,):
+            try:
+                path.unlink()
+            except FileNotFoundError:
+                pass
+        if ok is False:
+            return 4
+        self.say('ANDROID MODE restored%s' % ('' if wait_ble_on else ' (BLE_ON not awaited)'))
+        return 0
+
+    # ------------------------------------------------------------ status
+    def status(self):
+        cfg, env = self.cfg, self.env
+        ident = self.btd_identity()
+        snapshot = cfg.snapshot.exists()
+        if ident is not None:
+            mode = 'linux'
+        elif snapshot and self.snapshot_stale():
+            mode = 'android-held-off? (STALE snapshot from a previous boot, btd not running; run bt-mode android to restore)'
+        elif snapshot:
+            mode = 'android-held-off (btd not running; run bt-mode android to restore)'
+        else:
+            mode = 'android'
+        self.out('mode: %s' % mode)
+        self.out('btd pid: %s' % (ident['pid'] if ident else 'none'))
+        if ident:
+            self.out('btd state: %s' % ident['state'])
+        try:
+            inv = env.inventory()
+            descs = ['%d(%s)' % (pid, 'btd' if ident and pid == ident['pid'] else
+                                 'HAL' if self.is_hal(pid) else 'other') for pid in inv['holders']]
+            self.out('node holders: %s' % (', '.join(descs) or 'none'))
+            self.out('tx threads: %s' % (inv['tx'] or 'none'))
+        except Exception as error:                   # noqa: BLE001
+            self.out('inventory unavailable: %s' % (error,))
+        try:
+            self.out('android manager state: %s' % self.manager_state())
+        except Exception as error:                   # noqa: BLE001
+            self.out('android manager state unavailable: %s' % (error,))
+        self.out('snapshot: %s' % (('present (previous boot)' if self.snapshot_stale() else 'present') if snapshot else 'absent'))
+        if snapshot:
+            try:
+                if json.loads(cfg.snapshot.read_text()).get('classic_on') is True:
+                    self.out('android classic BT before linux mode: ON (bt-mode android turns it back on)')
+            except (OSError, ValueError):
+                pass
+        if ident:
+            status = env.btd_status()
+            self.out('btd ready: %s' % (bool(status and status.get('ready'))))
+        return 0
+
+
+def main(argv=None, env=None, cfg=None, out=print):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    usage = 'usage: bt-mode linux|android [--no-wait] [--force-restore] | status'
+    if not argv or argv[0] not in ('linux', 'android', 'status'):
+        out(usage)
+        return 2
+    command, flags = argv[0], set(argv[1:])
+    after_ss = 0
+    for flag in [f for f in flags if f.startswith('--after-ss=')]:          # run18-btfix (deferred child only)
+        flags.discard(flag)
+        flags.add('--after-ss')
+        try:
+            after_ss = int(flag.split('=', 1)[1])
+        except ValueError:
+            out(usage)
+            return 2
+    allowed = {'android': {'--no-wait', '--force-restore', '--deferred', '--after-ss'}}.get(command, set())
+    if flags - allowed or ('--after-ss' in flags and '--deferred' not in flags):
+        out(usage)
+        return 2
+    deferred = '--deferred' in flags
+    cfg = cfg or Config()
+    env = env or RealEnv(cfg)
+    mode = Mode(env, cfg, out)
+    if command == 'status':
+        return mode.status()
+    if deferred:
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    lock = os.open(cfg.lock_path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
+    waited = 0.0
+    while True:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            break
+        except OSError:
+            if not deferred or waited >= cfg.deferred_lock_wait:   # the deferred child waits for its parent to exit
+                os.close(lock)
+                out('another bt-mode is running')
+                return 10
+            time.sleep(0.5)
+            waited += 0.5
+    try:
+        if command == 'linux':
+            try:
+                return mode.linux()
+            except Refused as refusal:
+                out('REFUSED: %s' % refusal)
+                return 2
+        if deferred:
+            return mode.android_deferred(after_ss, force_restore='--force-restore' in flags)
+        return mode.android_mode(wait_ble_on='--no-wait' not in flags, force_restore='--force-restore' in flags)
+    finally:
+        os.close(lock)
+
+
+if __name__ == '__main__':
+    try:
+        sys.exit(main())
+    except SystemExit:
+        raise
+    except BaseException:                            # noqa: BLE001
+        import traceback
+        text = traceback.format_exc()
+        try:
+            with open('/var/log/bt-mode.log', 'a') as log:
+                log.write('%s CRASH argv=%r uid=%d env=%r\n%s\n' % (time.strftime('%Y-%m-%d %H:%M:%S'), sys.argv,
+                          os.getuid(), {k: v for k, v in os.environ.items() if k.startswith(('LD_', 'PYTHON', 'PATH'))}, text))
+        except OSError:
+            pass
+        sys.stderr.write(text)
+        sys.exit(1)

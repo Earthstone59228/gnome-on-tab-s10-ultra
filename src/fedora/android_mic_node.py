@@ -29,7 +29,7 @@ import threading
 import time
 
 SOURCE = "android_mic"
-FIFO = "/run/android-mic.fifo"
+FIFO = os.environ.get("ANDROID_MIC_FIFO", "/run/android-mic.fifo")
 SOCK_ADDR = "\0scrcpy_6d696330"
 BRIDGE_PATH = os.environ.get("ANDROID_MIC_NODE_BRIDGE", "/usr/local/bin/android-bt")
 NO_FLAG = "/usr/local/etc/no-android-mic-node"

@@ -22,6 +22,14 @@ const RAMP_INTERVAL_MS = 16;
 const RAMP_GRACE_MS = 400;
 const RAMP_MIN_DELTA = 0.02;
 const RAMP_MAX_REARMS = 3;   // per fade: a panel that never reads back exactly what was written cannot loop us
+// FEDORA-NATIVE (2026-11-21 brightfix): the backlight is WRITE-ONLY for the slider. Upstream adopts every
+// "foreign" backlight value as the new slider position, and rebuilds the scales on every monitors-changed
+// (refresh-rate switch, idle 30 Hz, lock-time rebuilds) by reading the backlight back. With auto-brightness on,
+// the slider is a BIAS around 0.5 (target = ab + slider - 0.5), so adopting the backlight (e.g. 0.16) as the
+// slider drove the target to clamp(0.09 + 0.16 - 0.5) = 0 -> panel at minimum ("brightness nuked to 0").
+// Now: slider values survive monitors-changed; a foreign/late readback is never adopted, our own target is
+// re-asserted instead (debounced, so nothing can make us fight at more than ~3 writes/s).
+const REASSERT_DELAY_MS = 300;
 
 export const BrightnessManager = GObject.registerClass({
     Signals: {
@@ -156,7 +164,16 @@ export const BrightnessManager = GObject.registerClass({
         // a fade cut short by monitors-changed: finish it at its target, so the new scale does not adopt a
         // mid-fade backlight value as the slider position
         const pendingTargets = [];
+        // brightfix: remember slider positions per connector so the rebuilt scales keep them
+        const prevValues = this._savedSliders ??= new Map();
+        for (const [lm, scale] of this._monitorScales) {
+            for (const m of lm.get_monitors())
+                prevValues.set(m.get_connector(), scale.value);
+        }
+        const prevGlobal = this._globalScale ? this._globalScale.value : (this._savedGlobal ?? null);
+        this._savedGlobal = prevGlobal;
         for (const scale of this._monitorScales.values()) {
+            scale.stopReassert();
             const t = scale.rampTarget;
             scale.stopRamp();
             if (t !== null)
@@ -170,7 +187,16 @@ export const BrightnessManager = GObject.registerClass({
         this._monitorScales.clear();
 
         for (const monitor of monitors) {
-            const scale = new MonitorBrightnessScale(monitor, 1.0);
+            let prev = null;
+            for (const m of monitor.get_monitors()) {
+                if (prevValues.has(m.get_connector()))
+                    prev = prevValues.get(m.get_connector());
+            }
+            if (prev === null)
+                prev = prevGlobal;
+            const scale = new MonitorBrightnessScale(monitor, prev ?? 1.0);
+            if (prev !== null)
+                scale.claimCurrentBacklight();   // keep the slider, do not adopt the backlight
             scale._scaleChanged = true;
 
             scale.connectObject(
@@ -381,6 +407,10 @@ const MonitorBrightnessScale = GObject.registerClass({
         this._rampTimeoutId = 0;
         this._rampGraceId = 0;
         this._rampRearms = 0;
+        this._lastTarget = null;
+        this._foreignPending = false;
+        this._reassertId = 0;
+        this._foreignCount = 0;
 
         for (const backlight of this._getBacklights()) {
             backlight.connectObject('notify::brightness', () => {
@@ -420,10 +450,54 @@ const MonitorBrightnessScale = GObject.registerClass({
 
         if (backlight.brightness === this._currentBacklightBrightness)
             return false;
+        const first = this._currentBacklightBrightness === -1;
+        const was = this._currentBacklightBrightness;
         this._currentBacklightBrightness = backlight.brightness;
 
-        this.value = this._getRelativeBrightness(backlight);
-        return true;
+        if (first) {
+            // very first scale of the session: nothing to keep, the backlight is the best guess
+            this.value = this._getRelativeBrightness(backlight);
+            return true;
+        }
+
+        // brightfix: foreign / late readback -> never move the slider, re-assert our target
+        this._foreignCount++;
+        if (this._foreignCount <= 10 || this._foreignCount % 100 === 0) {
+            console.log(`brightfix: ignored backlight change ${was} -> ${backlight.brightness} ` +
+                `(target ${this._lastTarget}, #${this._foreignCount})`);
+        }
+        this._foreignPending = true;
+        return false;
+    }
+
+    claimCurrentBacklight() {
+        const [backlight] = this._getBacklights();
+        if (backlight)
+            this._currentBacklightBrightness = backlight.brightness;
+    }
+
+    _scheduleReassert() {
+        if (this._reassertId)
+            return;
+        this._reassertId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, REASSERT_DELAY_MS, () => {
+            this._reassertId = 0;
+            if (this._rampTimeoutId || this._lastTarget === null)
+                return GLib.SOURCE_REMOVE;
+            const [b] = this._getBacklights();
+            if (b && Math.abs(this._getRelativeBrightness(b) - this._lastTarget) > 0.001) {
+                this._setBacklightNow(this._lastTarget);
+                this._rampRearms = 0;
+                this._armGrace(this._lastTarget);
+            }
+            return GLib.SOURCE_REMOVE;
+        });
+    }
+
+    stopReassert() {
+        if (this._reassertId) {
+            GLib.source_remove(this._reassertId);
+            this._reassertId = 0;
+        }
     }
 
     syncWithScale(globalScale) {
@@ -434,6 +508,16 @@ const MonitorBrightnessScale = GObject.registerClass({
         const backlights = this._getBacklights();
         if (backlights.length === 0)
             return;
+
+        // brightfix: a foreign readback with an unchanged target -> debounced re-assert, no immediate write
+        if (this._foreignPending) {
+            this._foreignPending = false;
+            if (!this._ramp && this._lastTarget !== null && Math.abs(brightness - this._lastTarget) < 1e-4) {
+                this._scheduleReassert();
+                return;
+            }
+        }
+        this._lastTarget = brightness;
 
         // _sync() runs again on every notify::brightness of our own steps: same target = keep fading
         if (this._ramp && Math.abs(this._ramp.to - brightness) < 1e-4)

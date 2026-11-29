@@ -9,6 +9,7 @@ sys.path.insert(0, "/usr/local/bin")
 import importlib.machinery, importlib.util
 _l = importlib.machinery.SourceFileLoader("android_bt", "/usr/local/bin/android-bt")
 _s = importlib.util.spec_from_loader("android_bt", _l); bt = importlib.util.module_from_spec(_s); _l.exec_module(bt)
+bt.VIA_PRIV = True              # phase 3: bridge queue is root-only, go through `tablet-do android-bridge`
 
 class Win(Gtk.ApplicationWindow):
     def __init__(self, app):

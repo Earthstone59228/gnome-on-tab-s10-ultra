@@ -1,0 +1,5 @@
+# Let Mutter recognize sec_touchscreen as touch and use its native built-in-display mapping.
+# Preserve the existing calibration rule and all kernel axes; this does not match S Pen.
+ACTION=="add|change", SUBSYSTEM=="input", KERNEL=="event[0-9]*", ATTRS{name}=="sec_touchscreen", ENV{ID_INPUT_MOUSE}="", ENV{ID_INPUT_TOUCHSCREEN}="1"
+# libinput also inherits device-type tags from the immediate input parent.
+ACTION=="add|change", SUBSYSTEM=="input", KERNEL=="input[0-9]*", ATTR{name}=="sec_touchscreen", ENV{ID_INPUT_MOUSE}=""

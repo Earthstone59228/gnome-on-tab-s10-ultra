@@ -1,0 +1,56 @@
+#!/usr/bin/python3 -I
+"""haptic-stream -- long-lived variant of `haptic` for hot paths: one process per session instead of one per buzz.
+
+Reads lines from stdin until EOF. Each line must be 1-5 ASCII digits (milliseconds); values are clamped to 2000,
+0 is a no-op, anything else ends the process with an error. Writes "<ms>\\n" to the vibrator node it holds open.
+At most one write per 50 ms is honoured (extra lines are dropped). No arguments.
+"""
+import sys
+import time
+
+NODE = "/sys/class/timed_output/vibrator/enable"
+MAX_MS = 2000
+MIN_GAP = 0.05
+
+
+def parse_line(line):
+    """Return milliseconds (0..2000) or raise ValueError."""
+    text = line.rstrip("\n")
+    if not text or len(text) > 5 or any(c not in "0123456789" for c in text):
+        raise ValueError("haptic-stream: line must be 1-5 ASCII digits")
+    return min(int(text), MAX_MS)
+
+
+def serve(lines, write, monotonic=time.monotonic):
+    last = -1.0
+    for line in lines:
+        ms = parse_line(line)
+        now = monotonic()
+        if ms == 0 or now - last < MIN_GAP:
+            continue
+        last = now
+        write(ms)
+
+
+def main(argv):
+    if len(argv) != 1:
+        sys.stderr.write("usage: haptic-stream (milliseconds on stdin, one per line)\n")
+        return 2
+    stream = open(NODE, "w")
+
+    def write(ms):
+        stream.write("%d\n" % ms)
+        stream.flush()
+
+    try:
+        serve(sys.stdin, write)
+    except ValueError as error:
+        sys.stderr.write(str(error) + "\n")
+        return 2
+    finally:
+        stream.close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))

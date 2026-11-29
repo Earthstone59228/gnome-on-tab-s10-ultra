@@ -1,0 +1,3 @@
+# Allow the tablet Linux desktop group to use USB devices, including ADB.
+# Root keeps ownership; other users retain read access.
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", GROUP="41000", MODE="0664"

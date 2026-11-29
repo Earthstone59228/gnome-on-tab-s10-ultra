@@ -1,0 +1,64 @@
+#!/usr/bin/python3 -I
+"""mtk-mdpd 8|10 -- start the MediaTek MDP conversion helper for the calling decoder (Phase 4 d5, UN-AUDITED).
+
+The caller (rebuilt Showtime plugin / Firefox libavcodec, MTKHW_SPAWN=/usr/local/bin/tablet-do) passes its end of a
+SOCK_SEQPACKET socketpair as fd 0. Everything else is fixed here: helper path, Android linker path, init mount
+namespace. The helper runs as root in u:r:untrusted_app:s0 exactly as it does for today's root session.
+The helper is reaped when the caller closes its socket (the unprivileged caller cannot SIGKILL this root process).
+Needs `Defaults!/usr/local/libexec/tablet-priv/ !use_pty` (sudo 1.9.17 would otherwise relay fd 0 through a pipe
+when started from a terminal, which breaks SEQPACKET framing and SCM_RIGHTS dma-buf passing).
+"""
+import os
+import select
+import signal
+import socket
+import stat
+import sys
+import time
+
+HELPERS = {"8": "/data/local/tmp/mtk-video-repair-20261016/mtk-mdpd",
+           "10": "/data/local/tmp/mtk-video-20261112/mtk-mdpd10"}
+NSENTER = "/usr/bin/nsenter"
+ENV = {"LD_LIBRARY_PATH": "/vendor/lib64:/system/lib64:/apex/com.android.vndk.v34/lib64", "PATH": "/system/bin"}
+REAP_AFTER_HUP = 1.0
+
+
+def main(argv):
+    if len(argv) != 2 or argv[1] not in HELPERS:
+        sys.stderr.write("usage: mtk-mdpd 8|10\n")
+        return 2
+    st = os.fstat(0)
+    if not stat.S_ISSOCK(st.st_mode):
+        sys.stderr.write("mtk-mdpd: fd 0 must be the decoder socket\n")
+        return 2
+    s = socket.socket(fileno=os.dup(0))
+    try:
+        if s.type != socket.SOCK_SEQPACKET or s.family != socket.AF_UNIX:
+            sys.stderr.write("mtk-mdpd: fd 0 is not an AF_UNIX SOCK_SEQPACKET socket\n")
+            return 2
+    finally:
+        s.detach()
+    pid = os.fork()
+    if pid == 0:
+        os.execve(NSENTER, ["nsenter", "-t", "1", "-m", "--", HELPERS[argv[1]]], ENV)
+    # parent: keep fd 0 only to watch for the caller hanging up; never read from it
+    poller = select.poll()
+    poller.register(0, select.POLLRDHUP | select.POLLHUP | select.POLLERR)
+    hup_at = None
+    while True:
+        done, status = os.waitpid(pid, os.WNOHANG)
+        if done:
+            return os.waitstatus_to_exitcode(status) & 0xff
+        if hup_at is None:
+            if poller.poll(500):
+                hup_at = time.monotonic()
+        else:
+            if time.monotonic() - hup_at > REAP_AFTER_HUP:
+                os.kill(pid, signal.SIGKILL)
+                os.waitpid(pid, 0)
+                return 0
+            time.sleep(0.05)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))

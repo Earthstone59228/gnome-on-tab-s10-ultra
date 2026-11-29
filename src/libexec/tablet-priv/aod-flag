@@ -1,0 +1,54 @@
+#!/usr/bin/python3 -I
+"""aod-flag on|off -- create or remove /usr/local/etc/screen-blank-aod (the screen-blank AOD toggle flag).
+
+Fixed path, fixed content ("1\\n"), enum argument. Same effect as the extension's
+GLib.file_set_contents(AOD_FLAG, '1\\n') / Gio.File.delete().
+"""
+import errno
+import os
+import secrets
+import sys
+
+FLAG = "/usr/local/etc/screen-blank-aod"
+
+
+def validate(args):
+    if len(args) != 1 or args[0] not in ("on", "off"):
+        raise ValueError("usage: aod-flag on|off")
+    return args[0]
+
+
+def apply(flag, state):
+    if state == "on":
+        tmp = "%s.tmp%s" % (flag, secrets.token_hex(4))
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+        try:
+            with os.fdopen(fd, "w") as stream:
+                stream.write("1\n")
+            os.replace(tmp, flag)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+    else:
+        try:
+            os.unlink(flag)
+        except OSError as error:
+            if error.errno != errno.ENOENT:
+                raise
+
+
+def main(argv):
+    try:
+        state = validate(argv[1:])
+    except ValueError as error:
+        sys.stderr.write(str(error) + "\n")
+        return 2
+    apply(FLAG, state)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))

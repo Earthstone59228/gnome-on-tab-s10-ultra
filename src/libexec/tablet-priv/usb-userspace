@@ -1,0 +1,7 @@
+#!/bin/sh
+set -eu
+[ "$#" -eq 0 ] || exit 2
+[ "$(id -u)" -eq 0 ] || exit 1
+cd /
+umask 077
+nohup /usr/bin/python3 -I /usr/local/libexec/tablet-usb-userspace.py </dev/null >>/run/tablet-usb-userspace.log 2>&1 &

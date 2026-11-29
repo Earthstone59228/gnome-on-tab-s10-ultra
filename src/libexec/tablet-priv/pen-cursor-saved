@@ -1,0 +1,58 @@
+#!/usr/bin/python3 -I
+"""pen-cursor-saved reset|clear|set:THEME -- manage /usr/local/etc/pen-cursor-hide.saved (crash-recovery marker
+of the pen-cursor-hide extension). Content is exactly "reset" or "set:THEME" plus newline; clear removes it.
+THEME: 1-64 characters from [A-Za-z0-9._+ -], not starting with a dash or space.
+"""
+import errno
+import os
+import re
+import secrets
+import sys
+
+SAVED = "/usr/local/etc/pen-cursor-hide.saved"
+THEME = re.compile(r"\Aset:[A-Za-z0-9._+][A-Za-z0-9._+ -]{0,63}\Z")
+
+
+def validate(args):
+    if len(args) != 1:
+        raise ValueError("usage: pen-cursor-saved reset|clear|set:THEME")
+    value = args[0]
+    if value in ("reset", "clear") or THEME.match(value):
+        return value
+    raise ValueError("invalid pen-cursor-saved value")
+
+
+def apply(path, value):
+    if value == "clear":
+        try:
+            os.unlink(path)
+        except OSError as error:
+            if error.errno != errno.ENOENT:
+                raise
+        return
+    tmp = "%s.tmp%s" % (path, secrets.token_hex(4))
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+    try:
+        with os.fdopen(fd, "w") as stream:
+            stream.write(value + "\n")
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def main(argv):
+    try:
+        value = validate(argv[1:])
+    except ValueError as error:
+        sys.stderr.write(str(error) + "\n")
+        return 2
+    apply(SAVED, value)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))

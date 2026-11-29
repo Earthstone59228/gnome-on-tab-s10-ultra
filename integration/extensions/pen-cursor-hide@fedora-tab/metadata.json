@@ -1,0 +1,7 @@
+{
+  "uuid": "pen-cursor-hide@fedora-tab",
+  "name": "Pen/touch cursor hide (Tab S10 Ultra)",
+  "description": "Hides the mouse arrow while the S Pen or the touchscreen is the last input device; shows it again as soon as a real mouse/trackpad moves. Visual only (blank cursor theme swap): pointer focus and pen clicks are untouched.",
+  "shell-version": ["50"],
+  "session-modes": ["user", "unlock-dialog"]
+}

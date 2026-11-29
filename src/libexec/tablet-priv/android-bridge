@@ -1,0 +1,133 @@
+#!/usr/bin/python3 -I
+"""android-bridge VERB [SECONDS] -- one request to the Android bridge (file-drop RPC), nothing else.
+
+VERB is one of the fixed whitelist that android-bridge.sh serves (enum, no free text):
+  bt-on bt-off bt-status bt-list cam-front cam-back cam-0 cam-1 cam-2 cam-3 cam-stop cam-list mic-start mic-stop
+SECONDS: digits only, clamped to 1..60 (default 25, same as android-bt request()).
+Writes <id>.req into the root-only queue dir, waits for <id>.rsp, prints the reply verbatim on stdout.
+Errors go to stderr with exit 1 (messages identical to android-bt's RuntimeErrors).
+"""
+import fcntl
+import os
+import secrets
+import stat
+import sys
+import time
+
+QUEUE = "/var/lib/android-bridge"
+VERBS = frozenset(["bt-on", "bt-off", "bt-status", "bt-list", "cam-front", "cam-back", "cam-0", "cam-1",
+                   "cam-2", "cam-3", "cam-stop", "cam-list", "mic-start", "mic-stop"])
+DEFAULT_TIMEOUT = 25
+MAX_TIMEOUT = 60
+MAX_REPLY = 256 * 1024
+
+BT_VERBS = ("bt-on", "bt-off")
+BT_LOCK = "/run/bt-mode.lock"          # the same lock bt-mode holds for a whole linux/android transition
+BT_GRACE = 22                          # android-bridge.sh: request already picked up runs <= 20 s (sh_cmd) + 1 s poll
+
+
+def btd_running(proc="/proc"):
+    """True if any process runs a btd.py (any copy: /usr/local/lib/btd, /root/tablet-sec-b*, relative)."""
+    for name in os.listdir(proc):
+        if not name.isdigit():
+            continue
+        try:
+            with open(os.path.join(proc, name, "cmdline"), "rb") as stream:
+                argv = stream.read().split(b"\0")
+        except OSError:
+            continue
+        if any(arg == b"btd.py" or arg.endswith(b"/btd.py") for arg in argv):
+            return True
+    return False
+
+
+def bt_guarded(call, timeout, sleep=time.sleep):
+    """Run call(timeout) for bt-on/bt-off only while no bt-mode transition runs and btd is not running.
+    The lock is held through the whole RPC and, after a timeout, BT_GRACE more seconds: a request the Android
+    bridge already picked up cannot be cancelled and must finish before bt-mode may start."""
+    try:
+        fd = os.open(BT_LOCK, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    except OSError:
+        raise RuntimeError("Bluetooth mode lock unavailable")
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            raise RuntimeError("Bluetooth mode switch in progress; try again later")
+        if btd_running():
+            raise RuntimeError("Linux Bluetooth mode is active (btd running); run bt-mode android first")
+        try:
+            return call(max(timeout, 25))
+        except RuntimeError:
+            sleep(BT_GRACE)
+            raise
+    finally:
+        os.close(fd)
+
+
+def validate(args):
+    """Return (verb, timeout_seconds) or raise ValueError with a short message."""
+    if not 1 <= len(args) <= 2:
+        raise ValueError("usage: android-bridge VERB [SECONDS]")
+    verb = args[0]
+    if verb not in VERBS:
+        raise ValueError("unknown bridge verb")
+    timeout = DEFAULT_TIMEOUT
+    if len(args) == 2:
+        text = args[1]
+        if not text or len(text) > 6 or any(c not in "0123456789" for c in text):
+            raise ValueError("timeout must be 1-6 ASCII digits")
+        timeout = min(max(int(text), 1), MAX_TIMEOUT)
+    return verb, timeout
+
+
+def exchange(queue, verb, timeout, sleep=time.sleep, monotonic=time.monotonic):
+    """Drop the request, wait for the reply. Raises RuntimeError with android-bt's wording."""
+    try:
+        st = os.lstat(queue)
+    except OSError:
+        st = None
+    if st is None or not stat.S_ISDIR(st.st_mode):
+        raise RuntimeError("android bridge not running (start a session through the supervisor)")
+    rid = secrets.token_hex(6)
+    tmp, req, rsp = (os.path.join(queue, rid + ext) for ext in (".tmpreq", ".req", ".rsp"))
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w") as stream:
+        stream.write(verb)
+    os.replace(tmp, req)
+    end = monotonic() + timeout
+    while monotonic() < end:
+        if os.path.exists(rsp):
+            with open(rsp) as stream:
+                out = stream.read(MAX_REPLY)
+            os.unlink(rsp)
+            return out
+        sleep(0.2)
+    try:
+        os.unlink(req)
+    except OSError:
+        pass
+    raise RuntimeError("no answer from the android bridge")
+
+
+def main(argv):
+    try:
+        verb, timeout = validate(argv[1:])
+    except ValueError as error:
+        sys.stderr.write(str(error) + "\n")
+        return 2
+    try:
+        if verb in BT_VERBS:
+            reply = bt_guarded(lambda secs: exchange(QUEUE, verb, secs), timeout)
+        else:
+            reply = exchange(QUEUE, verb, timeout)
+    except RuntimeError as error:
+        sys.stderr.write(str(error) + "\n")
+        return 1
+    sys.stdout.write(reply)
+    sys.stdout.flush()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))

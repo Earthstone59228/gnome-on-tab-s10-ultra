@@ -20,7 +20,10 @@ mkdir -p "$stage/android/data/local/tmp" \
   "$stage/fedora/usr/local/lib/udev/rules.d" \
   "$stage/fedora/usr/share/dbus-1/services" \
   "$stage/fedora/etc/NetworkManager/conf.d" \
-  "$stage/fedora/etc/libinput" "$stage/termux/home"
+  "$stage/fedora/etc/libinput" "$stage/termux/home" \
+  "$stage/fedora/usr/local/lib/btd" "$stage/fedora/usr/local/libexec" \
+  "$stage/fedora/etc/dbus-1/system.d" "$stage/fedora/etc/udev/rules.d" \
+  "$stage/fedora/etc/ssh"
 
 android_files=(
   android-bridge.sh fedora-enter.sh fedora-session-gnome-shell.sh
@@ -59,8 +62,13 @@ cp -p "$repo/config/input/local-overrides.quirks" \
   "$stage/fedora/etc/libinput/"
 cp -a "$repo/integration/gnome-shell-fixes/." \
   "$stage/fedora/usr/local/share/gnome-shell-fixes/"
-cp -a "$repo/integration/screen-blank@fedora-tab" \
+cp -a "$repo"/integration/extensions/. \
   "$stage/fedora/usr/local/share/gnome-shell/extensions/"
+cp -p "$repo"/src/btd/* "$stage/fedora/usr/local/lib/btd/"
+cp -a "$repo"/src/libexec/. "$stage/fedora/usr/local/libexec/"
+cp -p "$repo/config/dbus/session-local.conf" "$stage/fedora/etc/dbus-1/"
+cp -p "$repo/config/dbus/tab-nonroot.conf" "$stage/fedora/etc/dbus-1/system.d/"
+cp -p "$repo"/config/udev/*.rules "$stage/fedora/etc/udev/rules.d/"
 cp -p "$repo"/integration/desktop/*.desktop \
   "$stage/fedora/usr/local/share/applications/"
 cp -p "$repo/integration/org.gnome.ScreenSaver.service" \

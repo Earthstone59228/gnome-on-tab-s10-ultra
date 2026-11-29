@@ -26,6 +26,10 @@ first, the ghost removes itself within 2 s — a leftover ghost would make Andro
 import errno
 import fcntl
 import glob
+import json
+import re
+import stat
+import tempfile
 import os
 import select
 import signal
@@ -50,6 +54,46 @@ FALLBACK = {
 
 def log(msg):
     print("%s [pogo-ghost] %s" % (time.strftime("%H:%M:%S"), msg), flush=True)
+
+
+def publish_ghost_identity(fd):
+    # UI_GET_SYSNAME is read-only and operates on this very uinput OFD.
+    # Precreate this directory root:root 0700; absence disables the P3 gate,
+    # never the existing keyboard ghost. Never use a user-writable directory.
+    directory = '/var/lib/tablet-sec/pogo-identity'
+    for component in ('/', '/var', '/var/lib', '/var/lib/tablet-sec', directory):
+        info = os.stat(component, follow_symlinks=False)
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+            raise RuntimeError('untrusted identity path')
+    if stat.S_IMODE(info.st_mode) != 0o700:
+        raise RuntimeError('identity directory must be private')
+    buf = bytearray(128)
+    fcntl.ioctl(fd, 0x80000000 | (len(buf) << 16) | (ord('U') << 8) | 44, buf, True)
+    sysname = bytes(buf).split(b'\0',1)[0].decode('ascii')
+    if not re.fullmatch(r'input[0-9]+',sysname):
+        raise RuntimeError('unexpected UI_GET_SYSNAME result')
+    if len(sys.argv)<2 or not sys.argv[1].isdigit() or int(sys.argv[1])<=1:
+        raise RuntimeError('missing supervisor identity')
+    owner_pid=int(sys.argv[1])
+    owner_path='/proc/%d' % owner_pid
+    owner_stat=os.stat(owner_path)
+    owner_fields=open(owner_path+'/stat').read().rsplit(')',1)[1].split()
+    if owner_stat.st_uid!=0 or owner_fields[0] in ('Z','X'):
+        raise RuntimeError('supervisor is not a live root process')
+    fields = open('/proc/self/stat').read().rsplit(')',1)[1].split()
+    data = {'boot_id':open('/proc/sys/kernel/random/boot_id').read().strip(),
+            'pid':os.getpid(),'start_ticks':int(fields[19]),'uinput_fd':fd,'sysname':sysname,
+            'supervisor':{'pid':owner_pid,'start_ticks':int(owner_fields[19])}}
+    tmp_fd, temp = tempfile.mkstemp(prefix='.ghost-',dir=directory)
+    try:
+        os.fchmod(tmp_fd,0o600)
+        with os.fdopen(tmp_fd,'w') as out:
+            json.dump(data,out,sort_keys=True); out.write('\n')
+        os.replace(temp,os.path.join(directory,'ghost.json'))
+    finally:
+        try: os.unlink(temp)
+        except FileNotFoundError: pass
+
 
 
 def bits(hexwords):
@@ -273,6 +317,10 @@ def main():
         sys.exit(1)
     log("ghost '%s' %04x:%04x created (%d keys, caps from %s)" % (spec["name"], VENDOR, PRODUCT, nkeys,
                                                                   "the attached keyboard" if real else "built-in copy"))
+    try:
+        publish_ghost_identity(fd)
+    except Exception as e:
+        log("ghost identity unavailable (P3 preflight must refuse): %r" % (e,))
 
     relay = Relay(fd)
     log("relay: ready (keyboards present at start, never relayed: %s)" % (", ".join(sorted(relay.initial)) or "none"))
@@ -295,7 +343,7 @@ def main():
     last_owner_check = 0.0
     while True:
         try:
-            readable, _, _ = select.select(list(relay.held), [], [], 0.5)
+            readable, _, _ = select.select(list(relay.held), [], [], 1.0)   # 2026-10-04 power: was 0.5 (scan() globbed /sys/class/input twice a second)
             # SAFETY (audit 2026-09-28): re-check the session's grab on the ghost before EVERY batch we relay, not
             # only when the keyboard was first grabbed — a relayed key on an ungrabbed ghost reaches Android.
             if readable and not relay.ghost_owned_elsewhere():

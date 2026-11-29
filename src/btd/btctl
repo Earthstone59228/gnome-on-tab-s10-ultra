@@ -1,0 +1,158 @@
+#!/usr/bin/python3
+"""btctl: tiny client for the btd control socket (/run/btd.sock, JSON lines).
+
+  btctl status | list | devices | events
+  btctl scan on [SECONDS] | scan off | scan SECONDS   (SECONDS form: on, stream found devices, off)
+  btctl pair MAC [le|classic] | connect MAC [le|classic] | disconnect MAC | remove MAC
+Add --json for raw output. Exit 0 ok, 1 command error, 2 cannot reach btd.
+"""
+import json
+import os
+import re
+import select
+import socket
+import sys
+import time
+
+SOCK = os.environ.get('BTD_SOCK', '/run/btd.sock')
+MAC = re.compile(r'^[0-9A-Fa-f]{2}(:[0-9A-Fa-f]{2}){5}$')
+
+
+def connect():
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        sock.connect(SOCK)
+    except OSError as error:
+        print('cannot reach btd at %s: %s' % (SOCK, error), file=sys.stderr)
+        raise SystemExit(2)
+    return sock, sock.makefile('rwb', buffering=0)
+
+
+def request(payload, timeout=130):
+    sock, stream = connect()
+    sock.settimeout(timeout)
+    try:
+        stream.write((json.dumps(dict(payload, id=1)) + '\n').encode())
+        line = stream.readline()
+        if not line:
+            raise SystemExit('btd closed the connection')
+        return json.loads(line)
+    finally:
+        sock.close()
+
+
+def show(reply, raw):
+    print(json.dumps(reply) if raw else json.dumps(reply, indent=2))
+    return 0 if reply.get('ok') else 1
+
+
+def stream_events():
+    """Open an events subscription; returns (sock, stream)."""
+    sock, stream = connect()
+    sock.settimeout(10)                          # b4: a wedged btd must not hang the ack read forever
+    stream.write(b'{"id":1,"cmd":"events"}\n')
+    ack = json.loads(stream.readline())
+    sock.settimeout(None)
+    if not ack.get('ok'):
+        print(ack, file=sys.stderr)
+        return sock, stream
+    return sock, stream
+
+
+def print_events(sock, stream, duration, raw):
+    deadline = None if duration is None else time.monotonic() + duration
+    buffer = b''
+    while True:
+        wait = None if deadline is None else max(0, deadline - time.monotonic())
+        if wait == 0:
+            return
+        ready, _, _ = select.select([sock], [], [], wait)
+        if not ready:
+            return
+        chunk = sock.recv(65536)
+        if not chunk:
+            return
+        buffer += chunk
+        while b'\n' in buffer:
+            line, buffer = buffer.split(b'\n', 1)
+            if raw:
+                print(line.decode(), flush=True)
+            else:
+                event = json.loads(line)
+                name = event.pop('event', '?')
+                event.pop('time', None)
+                print('%s %s' % (name, ' '.join('%s=%s' % kv for kv in event.items())), flush=True)
+
+
+def main(argv):
+    raw = '--json' in argv
+    argv = [a for a in argv if a != '--json']
+    if not argv:
+        print(__doc__)
+        return 1
+    cmd, rest = argv[0], argv[1:]
+    if cmd in ('status', 'list', 'devices') and not rest:
+        return show(request({'cmd': cmd}), raw)
+    if cmd == 'events' and not rest:
+        sock, stream = stream_events()
+        try:
+            print_events(sock, stream, None, raw)
+        except KeyboardInterrupt:
+            pass
+        return 0
+    if cmd == 'scan' and rest:
+        if rest[0] == 'off' and len(rest) == 1:
+            return show(request({'cmd': 'scan', 'mode': 'off'}), raw)
+        if rest[0] == 'on' and len(rest) <= 2:
+            payload = {'cmd': 'scan', 'mode': 'on'}
+            if len(rest) == 2:
+                payload['seconds'] = float(rest[1])
+            return show(request(payload), raw)
+        if len(rest) == 1 and re.fullmatch(r'\d+(\.\d+)?', rest[0]):
+            seconds = float(rest[0])
+            started = time.monotonic()              # b4: the deadline counts from HERE (b3 restarted it after
+            sock, stream = stream_events()          # the scan-on reply, and scan-off had no timeout of its own)
+            code = 1
+            try:
+                reply = request({'cmd': 'scan', 'mode': 'on', 'seconds': seconds + 5}, timeout=15)
+                if not reply.get('ok'):
+                    return show(reply, raw)
+                print_events(sock, stream, max(0.0, seconds - (time.monotonic() - started)), raw)
+                code = 0
+            finally:
+                try:
+                    request({'cmd': 'scan', 'mode': 'off'}, timeout=4)
+                except (OSError, SystemExit, ValueError):
+                    pass
+                sock.close()
+            return code
+    if cmd in ('pair', 'connect') and len(rest) in (1, 2) and MAC.fullmatch(rest[0]):
+        payload = {'cmd': cmd, 'mac': rest[0]}
+        if len(rest) == 2:
+            if rest[1] not in ('le', 'classic'):
+                print('transport must be le or classic', file=sys.stderr)
+                return 1
+            payload['transport'] = rest[1]
+        if cmd == 'pair':
+            sock, stream = stream_events()            # show passkey events during pairing
+            try:
+                import threading
+                result = []
+                thread = threading.Thread(target=lambda: result.append(request(payload)))
+                thread.start()
+                while thread.is_alive():
+                    print_events(sock, stream, 0.3, raw)
+                thread.join()
+                print_events(sock, stream, 0.2, raw)
+            finally:
+                sock.close()
+            return show(result[0], raw) if result else 1
+        return show(request(payload), raw)
+    if cmd in ('disconnect', 'remove') and len(rest) == 1 and MAC.fullmatch(rest[0]):
+        return show(request({'cmd': cmd, 'mac': rest[0]}), raw)
+    print(__doc__, file=sys.stderr)
+    return 1
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))

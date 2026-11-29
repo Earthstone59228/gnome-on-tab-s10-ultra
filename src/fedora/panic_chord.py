@@ -26,7 +26,7 @@ KEY_VOLUMEUP = 115
 EVIOCGKEY_96 = 0x80604518          # _IOC(READ, 'E', 0x18, 96): KEY_MAX 0x2ff -> 96 bytes
 NAMES = ("gpio-keys", "mtk-pmic-keys")
 HOLD_S = float(os.environ.get("PANIC_HOLD_S", "3.0"))
-POLL_S = 0.25
+POLL_S = 0.5     # 2026-10-04 power: was 0.25; the chord must be held 3 s, so 0.5 s sampling is still safe
 FLAG_PATH = os.environ.get("PANIC_FLAG", "/tmp/.fedora-panic")
 
 

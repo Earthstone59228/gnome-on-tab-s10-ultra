@@ -1,0 +1,12 @@
+{
+  "uuid": "screen-blank-cover@fedora-tab",
+  "name": "Screen blank and keyboard cover (Tab S10 Ultra)",
+  "description": "Power-key blanking and Book Cover Keyboard Slim disconnect/reconnect locking; AOD preference preserved while closed. Power wakes detached tablet use.",
+  "shell-version": [
+    "50"
+  ],
+  "session-modes": [
+    "user",
+    "unlock-dialog"
+  ]
+}
