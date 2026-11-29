@@ -66,6 +66,29 @@ The Bluetooth daemon in `src/btd` is staged to `/usr/local/lib/btd`. It needs a 
 
 The unprivileged session (`/usr/local/etc/session-nonroot`) needs the `tab` user (uid 41000, home `/root` with mode 1770 and group 41000), `/usr/bin/setpriv`, and the two D-Bus policy files in `config/dbus`. `tablet-do` runs `/usr/local/libexec/tablet-priv/<action>` through `sudo -n`. That needs a sudoers rule that lets `tab` run exactly those scripts. The rule on the tested tablet is not readable without root, so it is not included; write one that names each script.
 
+## Session helpers and outside inputs
+
+The supervisor depends on helpers in `/data/local/tmp`: `fedora-session-ime.sh` (swaps Android's keyboard for an inert one while GNOME owns the display), `fedora-android-ram.sh` (stops Secure Folder and four Samsung background apps for the session; opt out with `/data/local/tmp/no-android-ram-hook`), `audio-watchdog2.sh`, `fedora-gnome-display.sh`, `session-dp-hotplug.sh` and `dp-hotplug-enable.sh`.
+
+These inputs are used on the tested tablet but are not in this repository:
+
+- The Android input-method app `org.fedora.sessionime`, with the service `.InertIme`. The session does not start without it.
+- `/data/local/tmp/runas`, a static helper that posts the "session is starting" notifications as the shell user. Without it the notifications fail silently.
+- Two optional hooks the scripts skip when absent: `ramblast.sh` and `mullvad-down.sh`.
+
+The launcher refuses to start a session unless `/data/local/tmp/.fedora-ime-runtime-admitted` exists and every SHA-256 hash in it matches. Create it as root after installing the files, and again whenever one of them changes:
+
+```sh
+cd /data/local/tmp
+sha256sum "$(pm path org.fedora.sessionime | sed 's/^package://')" \
+  "$PWD/fedora-session-ime.sh" "$PWD/fedora-android-settings.sh" "$PWD/fedora-android-ram.sh" \
+  "$PWD/fedora-session-gnome-shell.sh" "$PWD/fedora-gnome-display.sh" \
+  "$PWD/session-dp-hotplug.sh" "$PWD/dp-hotplug-enable.sh" \
+  /data/fedora/usr/local/bin/gnome-display-transition.py \
+  /data/fedora/usr/local/bin/fake_sessionmanager.py \
+  /data/fedora/usr/local/lib/udev/rules.d/99-dp-hotplug-synth.rules > .fedora-ime-runtime-admitted
+```
+
 ## Lock screen
 
 The lock screen is armed only when `fake_gdm.py` owns `org.gnome.DisplayManager`, the session user has a password in `/etc/shadow`, and both lock overlays are installed: `ui/shellDBus.js` and `ui/unlockDialog.js`. Both are copies of GNOME Shell 50.5. The runner checks the shell version and leaves the lock disabled on any other version, because one overlay without the other is either a bypass or a lock-out.

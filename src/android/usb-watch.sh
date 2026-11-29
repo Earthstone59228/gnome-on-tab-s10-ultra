@@ -47,7 +47,7 @@ while [ -z "$SUP" ] || kill -0 "$SUP" 2>/dev/null; do
 			fi
 		done
 	fi
-	sleep 2
+	sleep 5     # 2026-10-04 power: was 2 (a dozen forks per pass); hotplug is noticed within 5 s
 done
 GS=$(gs_pid)
 for id in $binds; do [ -n "$GS" ] && nsenter -t "$GS" -m -- umount -l "$R/run/media/root/$id" 2>/dev/null; done

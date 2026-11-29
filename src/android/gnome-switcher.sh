@@ -1,7 +1,7 @@
 #!/system/bin/sh
 # gnome-switcher.sh (2026-09-27) — "dual boot" switch: in Android, press VOL UP, VOL DOWN, VOL UP, VOL DOWN within
-# 2 s to start the Fedora GNOME session (no PC needed). Started once per boot by fedora-enter.sh
-# after root access is available. Leave GNOME with Log Out or the panic chord as usual.
+# 2 s to start the Fedora GNOME session (no PC needed). Started once per boot by fedora-enter.sh (i.e. by reroot.sh,
+# because root only exists after the exploit runs). Leave GNOME with Log Out or the panic chord as usual.
 # Rules: only while Android is UNLOCKED (never a way around Android's lock screen), only when no session runs,
 # battery >= 10 %. Reads the two button devices (switcher_keys.py) without grabbing them (Android keeps working normally).
 # Feedback: one 120 ms buzz = starting; two short buzzes = refused (see $LOG). Opt-out: touch $T/no-gnome-switcher

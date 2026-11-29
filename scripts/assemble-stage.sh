@@ -29,6 +29,8 @@ android_files=(
   android-bridge.sh fedora-enter.sh fedora-session-gnome-shell.sh
   fedora-restore.sh fedora-android-settings.sh
   gnome-switcher.sh input-hide.sh usb-watch.sh fedora-ssh.sh
+  audio-watchdog2.sh fedora-session-ime.sh fedora-android-ram.sh
+  fedora-gnome-display.sh session-dp-hotplug.sh dp-hotplug-enable.sh
 )
 for name in "${android_files[@]}"; do
   cp -p "$repo/src/android/$name" "$stage/android/data/local/tmp/$name"

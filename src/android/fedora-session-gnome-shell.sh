@@ -14,6 +14,24 @@ T=/data/local/tmp
 HB=$T/.fedora-session-gnome-shell-hb
 LOG=$T/fedora-session-gnome-shell.log
 log() { echo "$(date) $*" >> "$LOG"; }
+# 2026-10-04 cooldown: Android must have run COOL_S seconds since system_server last (re)started before SF is
+# stopped (a session started 27 s after the previous restore killed system_server: Wallpaper onServiceConnected ->
+# SurfaceControl DEAD_OBJECT with SF stopped). Fail-open if the age cannot be read. Bypass: touch $T/skip-cooldown
+# or pass "nocool" as 2nd arg. Only STARTING is delayed; the in-session panic chord is untouched.
+COOL_S=300
+COOL_MAX=1200
+CPID=$T/.fedora-cooldown.pid
+# Posting as uid 0 fails ("root" is not a package); runas (static helper, runas.c) drops to the shell uid first.
+notify() { runcon u:r:shell:s0 "$T/runas" 2000 2000 /system/bin/cmd notification post -t "Fedora GNOME" gnome_session "$1" >/dev/null 2>&1; }
+android_age() {
+	ss=$(pidof system_server | cut -d" " -f1)
+	[ -n "$ss" ] || return 1
+	st=$(sed "s/.*) //" /proc/$ss/stat 2>/dev/null | cut -d" " -f20)
+	up=$(cut -d. -f1 /proc/uptime)
+	[ -n "$st" ] && [ -n "$up" ] && echo $((up - st / 100))
+}
+# pkill -x does not match sfsentinel on this Android (returns 1 with the process alive); kill by pid instead
+kill_sentinel() { for _sp in $(pidof sfsentinel 2>/dev/null); do kill -9 "$_sp" 2>/dev/null; done; }
 # Same chroot-scoped kill as fedora-restore.sh: never touches Android/Termux
 # processes that share a name (python3, dbus-daemon).
 # Root of a process as seen from here; falls back to a live thread when the
@@ -52,11 +70,115 @@ kill_compositors() {
 	return 1
 }
 
+# Ask Mutter to stop external scanout BEFORE releasing its buffers.
+# A failed request with HDMI attached defers forced termination; the monitor retries.
+hotplug_worker_matches() {
+    [ -n "$DPHPID" ] || return 1
+    _hp_script=$(tr '\000' '\n' < /proc/$DPHPID/cmdline 2>/dev/null | sed -n '2p')
+    case "$_hp_script" in
+        "$T/session-dp-hotplug.sh"|"$T/dp-hotplug-enable.sh") return 0;;
+        *) return 1;;
+    esac
+}
+stop_session_hotplug() {
+    if hotplug_worker_matches; then
+        kill -TERM "$DPHPID" 2>/dev/null
+        sleep 0.2
+        hotplug_worker_matches && kill -9 "$DPHPID" 2>/dev/null
+    fi
+    return 0
+}
+
+stop_gnome_cleanly() {
+    _lock="$T/.fedora-stop-$SPID"
+    mkdir "$_lock" 2>/dev/null || return 1
+    touch "$R/tmp/.gnome-dp-exit"
+    stop_session_hotplug
+    _safe=0
+    if timeout -k 2 16 sh "$T/fedora-gnome-display.sh" internal-only >> "$LOG" 2>&1; then
+        _safe=1
+    elif [ "$(cat /sys/class/switch/hdmi/state 2>/dev/null)" = 0 ]; then
+        _safe=1
+    fi
+    if [ "$_safe" != 1 ]; then
+        log "exit deferred: Mutter could not deactivate HDMI; unplug dock to allow recovery"
+        touch "$T/.fedora-exit-pending-$SPID"
+        rmdir "$_lock" 2>/dev/null
+        return 1
+    fi
+    _gpids=""
+    for _p in $(pgrep -x gnome-shell 2>/dev/null); do
+        [ "$(proc_root "$_p")" = "$R" ] || continue
+        _gpids="$_gpids $_p"
+        kill -TERM "$_p" 2>/dev/null
+    done
+    _wait=0
+    while [ "$_wait" -lt 8 ]; do
+        _alive=0
+        for _p in $_gpids; do kill -0 "$_p" 2>/dev/null && _alive=1; done
+        [ "$_alive" = 0 ] && break
+        sleep 1; _wait=$((_wait + 1))
+    done
+    log "native output cleanup completed; ending runner (TERM grace ${_wait}s)"
+    kill -KILL -- -"$CPID" 2>/dev/null
+    kill -KILL "$CPID" 2>/dev/null
+    kill_compositors
+    chown 1000:1000 /dev/dri/card0 2>/dev/null
+    chmod 0660 /dev/dri/card0 2>/dev/null
+    rm -f "$T/.fedora-exit-pending-$SPID"
+    rmdir "$_lock" 2>/dev/null
+    return 0
+}
+
+# ---------------- cooldown path (detached waiter, then starts the session) ----------------
+if [ "$1" = "cool" ]; then
+	MINS=$2
+	echo $$ > "$CPID"
+	rm -f "$T/cancel-gnome"
+	waited=0
+	log "cooldown: waiting for Android to settle (up to ${COOL_S}s since system_server start; cancel: touch $T/cancel-gnome)"
+	while :; do
+		if [ -e "$T/cancel-gnome" ]; then
+			rm -f "$T/cancel-gnome" "$CPID"; log "cooldown: cancelled"; notify "GNOME session start cancelled"; exit 0
+		fi
+		[ -e "$T/skip-cooldown" ] && break
+		age=$(android_age)
+		{ [ -z "$age" ] || [ "$age" -ge "$COOL_S" ]; } && break
+		if [ "$waited" -ge "$COOL_MAX" ]; then log "cooldown: gave up waiting after ${waited}s - starting anyway"; break; fi
+		sleep 2
+		waited=$((waited + 2))
+		# refresh the notification roughly every minute (same tag = replaced, not stacked)
+		[ $((waited % 60)) = 0 ] && notify "GNOME session starts in about $(( (COOL_S - age + 59) / 60 )) min (letting Android settle)"
+	done
+	rm -f "$CPID"
+	log "cooldown: done after ${waited}s - starting session"
+	exec sh "$0" "$MINS" nocool
+fi
+
+# Both launcher and direct supervisor invocation require hash-pinned runtime admission.
+sh "$T/fedora-session-ime.sh" launch-check || { log "IME runtime admission missing or stale; session refused"; exit 1; }
+# 2026-11-22: safety net. The vendor kbase r44 KCPU fence-timeout dump overflows its buffer and BUG()s (kernel panic)
+# after any GPU fault that leaves a fence pending (seen with Minecraft DRI3). Turn the timeout off for this boot so a
+# GPU fault kills only the faulting app. Resets at reboot. Opt-out: touch $T/no-mali-fence-timeout-off
+if [ ! -e "$T/no-mali-fence-timeout-off" ]; then
+	MDBG="$T/.dbgfs-mali"; mkdir -p "$MDBG" && mount -t debugfs none "$MDBG" 2>/dev/null
+	if [ -w "$MDBG/mali0/fence_signal_timeout_enable" ]; then
+		echo 0 > "$MDBG/mali0/fence_signal_timeout_enable"
+		log "mali: fence_signal_timeout_enable=$(cat "$MDBG/mali0/fence_signal_timeout_enable") (r44 dump-panic workaround)"
+	else
+		log "mali: fence timeout knob not found; panic safety net NOT active"
+	fi
+	umount "$MDBG" 2>/dev/null; rmdir "$MDBG" 2>/dev/null
+fi
+
 # ---------------- launcher path (default) ----------------
 # Argument is MINUTES, not seconds (same units/reasoning as fedora-session-gpu-test.sh).
 if [ "$1" != "sup" ]; then
 	MINS=${1:-2}
 	case "$MINS" in ''|*[!0-9]*) MINS=2;; esac
+	NOCOOL=0
+	[ "$2" = nocool ] && NOCOOL=1
+	[ -e "$T/skip-cooldown" ] && NOCOOL=1
 	if ! grep -q '^defex_off ' /proc/modules; then
 		log "prereq: defex_off NOT loaded — aborting (SF untouched)"; echo "prereq fail: defex_off not loaded (run fedora-enter.sh)"; exit 1
 	fi
@@ -93,6 +215,33 @@ if [ "$1" != "sup" ]; then
 	if [ ! -f "$T/fedora-android-settings.sh" ]; then
 		log "prereq: fedora-android-settings.sh missing — aborting (SF untouched)"; echo "prereq fail: fedora-android-settings.sh"; exit 1
 	fi
+	if [ ! -x "$T/fedora-session-ime.sh" ] || [ -e "$T/.fedora-session-ime" ] || [ -e "$T/.fedora-session-ime.tmp" ]; then
+		log "prereq: IME helper missing or earlier IME recovery pending — aborting before new supervisor"; exit 1
+	fi
+	# audit F04: everything the recovery path needs must exist BEFORE SurfaceFlinger is ever stopped
+	if [ ! -x "$R/usr/local/bin/mastercheck" ]; then
+		log "prereq: $R/usr/local/bin/mastercheck missing/not executable (restore cannot test DRM master) — aborting (SF untouched)"; echo "prereq fail: mastercheck"; exit 1
+	fi
+	if [ ! -x "$T/sfsentinel" ]; then
+		log "prereq: $T/sfsentinel missing/not executable (no SurfaceFlinger placeholder) — aborting (SF untouched)"; echo "prereq fail: sfsentinel"; exit 1
+	fi
+	if [ "$NOCOOL" = 0 ]; then
+		age=$(android_age)
+		if [ -n "$age" ] && [ "$age" -lt "$COOL_S" ]; then
+			cp=$(cat "$CPID" 2>/dev/null)
+			if [ -n "$cp" ] && tr "\0" " " < /proc/$cp/cmdline 2>/dev/null | grep -q "fedora-session-gnome-shell"; then
+				echo "cooldown already pending (cancel: touch $T/cancel-gnome)"; exit 0
+			fi
+			remain=$((COOL_S - age))
+			setsid nohup sh "$0" cool "$MINS" </dev/null > "$T/fedora-cooldown.log" 2>&1 &
+			echo "cooldown: Android up only ${age}s, session starts in ~${remain}s (skip: touch $T/skip-cooldown, cancel: touch $T/cancel-gnome)"
+			log "launcher: cooldown ${remain}s (android age ${age}s), waiter pid $!"
+			notify "GNOME session starts in about $(( (remain + 59) / 60 )) min (letting Android settle)"
+			exit 0
+		fi
+	fi
+	notify "GNOME session is starting - screen switches to GNOME in a few seconds"
+	sleep 4   # let the notification settle before SF is stopped (no Android window may animate then)
 	kill_compositors
 	setsid nohup sh "$0" sup "$MINS" </dev/null > "$T/fedora-supervisor-gnome-shell.log" 2>&1 &
 	echo "gnome-shell session started: time-box ${MINS}m, supervisor pid $!"
@@ -104,6 +253,26 @@ fi
 MINS=$2
 SPID=$$
 trap "" TERM INT HUP
+# audit F07: phase file "<name> <deadline-epoch|0>". The watchdog below treats a LIVE supervisor that is still in a
+# bring-up phase past its deadline as hung: it kills it and runs the shared restore itself (so exactly one restorer
+# runs). The run phase has no deadline (the time-box/monitor own it); a normal exit removes the file.
+PH=$T/.fedora-session-phase
+mono() { read -r _up _ </proc/uptime; echo "${_up%%.*}"; }   # monotonic seconds: immune to wall-clock steps
+# seconds 0 = no deadline (the run phase); anything else is a deadline that many seconds from now
+phase() { _dl=0; [ "$2" -gt 0 ] && _dl=$(( $(mono) + $2 )); echo "$1 $_dl $SPID" > "$PH.tmp" && mv -f "$PH.tmp" "$PH"; }
+# audit 2026-10-12 (batch2b): .fedora-bt-cycled is created and consumed inside ONE supervisor end path. Present at a START it is
+# stale (that supervisor died after its BT bounce) unless that supervisor is still alive (read its pid from the phase file BEFORE
+# this one overwrites it). Stale: leave Bluetooth as the user has it now and drop the flag, so this session end does not turn BT
+# on against a later user choice.
+if [ -f "$T/.fedora-bt-cycled" ]; then
+	_osp=""; [ -f "$PH" ] && read -r _ _ _osp < "$PH" 2>/dev/null
+	if [ -n "$_osp" ] && [ "$_osp" != "$SPID" ] && kill -0 "$_osp" 2>/dev/null; then
+		log "supervisor: .fedora-bt-cycled kept (supervisor $_osp is still finishing its restore)"
+	else
+		rm -f "$T/.fedora-bt-cycled"; log "supervisor: stale .fedora-bt-cycled from an earlier session removed (Bluetooth left as the user has it)"
+	fi
+fi
+phase bringup 480
 # 2026-09-26 audit #3 (daily use): the supervisor and its watchdog are the only things that bring
 # Android's display back, so the OOM killer must never pick them. oom_score_adj is INHERITED across
 # fork/exec, so the supervisor protects itself only AFTER the runner is forked (see below) — the GNOME
@@ -112,7 +281,7 @@ log "supervisor: start (pid $SPID, time-box ${MINS}m, gnome-shell --wayland --no
 
 setsid nohup sh -c '
 	trap - TERM
-	HB="'"$HB"'"; LOG="'"$LOG"'"; SPID='"$SPID"'
+	HB="'"$HB"'"; LOG="'"$LOG"'"; SPID='"$SPID"'; PH="'"$PH"'"
 	echo -1000 > /proc/$$/oom_score_adj 2>/dev/null
 	stale=0
 	wn=0
@@ -124,8 +293,12 @@ setsid nohup sh -c '
 		# digitizer is powered off in that state (tsp/enabled=0; the S Pen is a
 		# separate chip, unaffected). Nudge a wake key ~every 20s. (The per-minute
 		# `dumpsys power` evidence log was dropped after the fix was confirmed.)
+		# Ack is written only here, after any previous synchronous wake child exited.
+		# Missing, stale or invalid lease fails open to the original wake behavior.
+		park=0
+		if timeout -s KILL 3 chroot /data/fedora /usr/bin/python3 /usr/local/libexec/p3-lease-check.py ack "$SPID" "$$" >/dev/null 2>&1; then park=1; fi
 		wn=$((wn + 1))
-		if [ $((wn % 4)) -eq 0 ]; then
+		if [ $((wn % 4)) -eq 0 ] && [ "$park" != 1 ]; then
 			timeout 5 runcon u:r:shell:s0 /system/bin/input keyevent KEYCODE_WAKEUP >/dev/null 2>&1
 		fi
 		# 2026-09-21: keep the Samsung native bootchecker dead for the whole
@@ -139,11 +312,42 @@ setsid nohup sh -c '
 		NOW=$(date +%s)
 		HB_T=$(stat -c %Y "$HB" 2>/dev/null || echo 0)
 		if [ $((NOW - HB_T)) -gt 20 ]; then stale=$((stale + 1)); else stale=0; fi
-		if [ "$stale" -ge 2 ] && ! kill -0 "$SPID" 2>/dev/null; then
+		sdead=0
+		kill -0 "$SPID" 2>/dev/null || sdead=1
+		if [ "$sdead" = 0 ] && [ -f "$PH" ]; then
+			pname=""; pdl=0; psp=""
+			read -r pname pdl psp < "$PH" 2>/dev/null
+			if [ -n "$psp" ] && [ "$psp" != "$SPID" ]; then
+				echo "$(date) watchdog: a newer supervisor ($psp) owns the session — this watchdog ($SPID) retires" >> "$LOG"
+				exit 0
+			fi
+			case "$pdl" in ""|*[!0-9]*) pdl=0;; esac
+			read -r mup _ < /proc/uptime; MNOW=${mup%%.*}
+			if [ "$pdl" -gt 0 ] && [ "$MNOW" -gt "$pdl" ]; then
+				echo "$(date) watchdog: supervisor $SPID still in phase $pname $((MNOW - pdl))s past its deadline — killing it, restore follows" >> "$LOG"
+				kill -9 "$SPID" 2>/dev/null
+				sleep 1
+				sdead=1; stale=2
+			fi
+		fi
+		if [ "$stale" -ge 2 ] && [ "$sdead" = 1 ]; then
 			echo "$(date) watchdog: heartbeat stale x2 + supervisor $SPID dead — invoking shared restore" >> "$LOG"
+			# batch10b: same teardown as the main cleanup, for the watchdog-recovery path (bounded 10 s, non-fatal).
+			timeout -s KILL 10 sh /data/local/tmp/mullvad-down.sh 2>/dev/null
+			echo "$(date) watchdog: pre-restore mullvad rc=$? (non-fatal, missing file = batch10 not installed)" >> "$LOG"
 			sh "'"$T"'"/fedora-restore.sh
-			echo "$(date) watchdog: restore invocation returned rc=$? (re-armed)" >> "$LOG"
+			wrc=$?
+			echo "$(date) watchdog: restore invocation returned rc=$wrc" >> "$LOG"
 			stale=0
+			if [ "$wrc" = 0 ]; then
+				sh "'"$T"'"/fedora-android-settings.sh restore final || wrc=1
+			fi
+			if [ "$wrc" = 0 ]; then
+				rm -f "$PH"
+				echo "$(date) watchdog: restore succeeded — watchdog done" >> "$LOG"
+				exit 0
+			fi
+			echo "$(date) watchdog: restore failed — re-armed" >> "$LOG"
 		fi
 	done
 ' </dev/null >/dev/null 2>&1 &
@@ -153,6 +357,33 @@ WPID=$!
 # `runcon_shell svc power stayon true` actually ran `svc power` alone and the
 # stay-awake setting was never applied by the script. Forward everything.
 runcon_shell() { _c=$1; shift; runcon u:r:shell:s0 /system/bin/"$_c" "$@"; }
+
+# audit F05/F06: abort BEFORE SurfaceFlinger is stopped and unwind whatever bring-up already did (all of it is safe
+# while SF is still up). Every variable is optional; the ones not set yet are simply empty.
+abort_before_sf() {
+	log "supervisor: ABORT — $1; SurfaceFlinger NOT stopped, unwinding"
+	[ -n "$AWPID" ] && kill -9 "$AWPID" 2>/dev/null
+	[ -n "$IHON" ] && { sh "$T/input-hide.sh" off; IHON=""; }
+	# audit 2026-10-12 (batch2): put the media volume back if this session already pinned it (SF is still up here)
+	[ -f "$T/.fedora-media-volume-snapshot" ] && command -v mv_restore >/dev/null 2>&1 && mv_restore
+	[ -n "$PGPID" ] && { kill "$PGPID" 2>/dev/null; sleep 1; kill -9 "$PGPID" 2>/dev/null; PGPID=""; }
+	runcon u:r:shell:s0 /system/bin/cmd power set-wakelock release FULL_WAKE_LOCK >/dev/null 2>&1
+	runcon u:r:shell:s0 /system/bin/cmd power suppress-ambient-display fedora-session false >/dev/null 2>&1
+	# A transient failure after selecting the inert IME must keep automatic recovery alive.
+	phase abort-before-sf 0
+	ar=0; recovered=0
+	while [ "$ar" -lt 3 ]; do
+		if sh "$T/fedora-android-settings.sh" restore final; then recovered=1; break; fi
+		ar=$((ar + 1)); sleep 2
+	done
+	if [ "$recovered" = 1 ]; then
+		kill -9 "$WPID" 2>/dev/null
+		rm -f "$PH"
+	else
+		log "supervisor: pre-SF settings/IME restore failed; originals and watchdog retained for recovery"
+	fi
+	exit 1
+}
 
 # 2026-09-21 incident fix (19:48:09 rescueparty_by_bootchecker reboot ~76s into
 # a healthy session, decoded from /data/log/rescueparty_log): Android's
@@ -173,7 +404,9 @@ runcon_shell() { _c=$1; shift; runcon u:r:shell:s0 /system/bin/"$_c" "$@"; }
 # fedora-restore.sh). Android auto-brightness off for the session: GNOME owns the panel backlight now, and two
 # controllers writing /sys/class/backlight/panel made GNOME's slider jump (P.1). Timeout max: stayon only
 # covers "plugged in", so an unplugged session would otherwise hit Android's idle screen-off.
-sh "$T/fedora-android-settings.sh" save
+[ -x "$T/fedora-session-ime.sh" ] || abort_before_sf "session IME helper missing"
+sh "$T/fedora-android-settings.sh" save || abort_before_sf "could not save/apply the protective Android settings (rotation, idle, crash dialogs)"
+sh "$T/fedora-session-ime.sh" prepare || abort_before_sf "could not prepare inert Android IME"
 # 2026-09-27 ROOT CAUSE of the ColorFade crash loops (sessions #2, #4): `svc power stayon true` never worked from
 # this root context — svc runs app_process, which fails here with CANNOT LINK libnativeloader.so — so nothing
 # held Android awake: after the wake key it fell back into Doze/AOD ~4 s later, i.e. right after SF was stopped.
@@ -184,6 +417,15 @@ PWR="runcon u:r:shell:s0 /system/bin/cmd power"
 $PWR suppress-ambient-display fedora-session true >/dev/null 2>&1
 $PWR set-wakelock acquire FULL_WAKE_LOCK >/dev/null 2>&1
 log "supervisor: FULL_WAKE_LOCK held + AOD suppressed: $($PWR set-wakelock list 2>/dev/null | grep -o 'held=[a-z]*' | head -1) aod-tokens=$($PWR list-ambient-display-suppression-tokens 2>/dev/null | tr -d '\n')"
+# 2026-11-15 RUN18-NET: non-root tab session. Android netd BPF ownerMatch has BACKGROUND_MATCH (allowlist) on, so
+# uids >= 10000 not on it get EPERM on all egress (DNS/https). Allow the tab uid 41000 and the isolated browser uid
+# 60002 (parser uid stays denied). The bit is lost on every zygote/system_server restart (session-end recovery) and
+# reboot, so re-apply at every session start (SF still up, no zygote restart before the runner launch). Non-fatal.
+NETC="runcon u:r:shell:s0 /system/bin/cmd connectivity"
+if [ -e "$R/usr/local/etc/session-nonroot" ]; then
+	for nu in 41000 60002; do timeout 5 $NETC set-background-networking-enabled-for-uid $nu true >/dev/null 2>&1; done
+	log "supervisor: netd background allow set for 41000 60002 (session-nonroot): $(timeout 5 $NETC get-background-networking-enabled-for-uid 41000 2>/dev/null)"
+fi
 # Wake the device NOW (SF still up, `input` works) so the finger digitizer is
 # powered when the session starts; verify + log wakefulness and tsp state.
 runcon u:r:shell:s0 /system/bin/input keyevent KEYCODE_WAKEUP
@@ -218,12 +460,7 @@ while [ "$w" -lt 30 ]; do
 done
 log "supervisor: wake nudge sent: $(echo "$pw" | grep -m1 mWakefulness=) display idle-stable=$ready after ${w}s tsp_enabled=$(cat /sys/class/sec/tsp/enabled 2>/dev/null)"
 if [ "$ready" != 1 ]; then
-	log "supervisor: ABORT — Android display did not settle (dream/animation still active); SurfaceFlinger NOT stopped"
-	$PWR set-wakelock release FULL_WAKE_LOCK >/dev/null 2>&1
-	$PWR suppress-ambient-display fedora-session false >/dev/null 2>&1
-	sh "$T/fedora-android-settings.sh" restore
-	kill -9 "$WPID" 2>/dev/null
-	exit 1
+	abort_before_sf "Android display did not settle (dream/animation still active)"
 fi
 # Defuse 2: archive + keep the native bootchecker dead for the whole session.
 # It is a oneshot (normally 'stopped') but init auto-RESTARTS it on framework
@@ -309,6 +546,207 @@ fi
 # queues with unread handshakes). So verify the bridge actually answers from the chroot and re-trigger up to 3x;
 # a wedged PA is also caught because its listener refuses connections. Live-proven 22:19-22:21: killing both PAs +
 # one re-trigger restored the full chain.
+# 2026-10-12 batch2 (items 1+13): Android STREAM_MUSIC pin with a per-device snapshot/restore. `cmd audio` has no per-device
+# getter, and get-stream-volume only reports the ACTIVE device, so values are read from the STREAM_MUSIC block of
+# dumpsys audio ("Current: <hexid> (<name>): <idx>\<x10>" and "Devices: name(hexid)"). Device ids for set-device-volume are
+# DECIMAL (a hex id typed as decimal creates a bogus device slot, seen live 2026-10-12: volume_music_0x50).
+# Pinned: the speaker (2) + every currently active output device (e.g. bt_a2dp 128). Snapshot is kept if it already exists
+# (an earlier session that never restored holds the real originals). Restore sets only the snapshotted devices back.
+MV_SNAP=$T/.fedora-media-volume-snapshot
+mv_dump() {
+	timeout -s KILL 15 runcon u:r:shell:s0 /system/bin/dumpsys audio 2>/dev/null | awk '
+/^- STREAM_MUSIC:/ {f=1; next}
+f && /^- STREAM_/ {exit}
+f && /Current:/ { s=$0; sub(/^ *Current: */,"",s); n=split(s,a,", "); for(i=1;i<=n;i++){ split(a[i],b," "); v=a[i]; sub(/^[^:]*\): */,"",v); sub(/\\.*/,"",v); print "cur " b[1] " " v } }
+f && /Devices:/ { s=$0; sub(/^ *Devices: */,"",s); n=split(s,a,", "); for(i=1;i<=n;i++){ p=index(a[i],"("); q=index(a[i],")"); if(p>0 && q>p) print "act " substr(a[i],p+1,q-p-1) } }'
+}
+mv_pin() {
+	mv_want=$(tr -dc 0-9 < "$T/fedora-media-volume" 2>/dev/null)
+	case "$mv_want" in ''|*[!0-9]*) mv_want=15;; esac
+	[ "$mv_want" -gt 15 ] && mv_want=15
+	mv_out=$(mv_dump)
+	if [ -z "$mv_out" ]; then
+		# parse failed: old behaviour (speaker only, no snapshot possible)
+		timeout -s KILL 10 runcon u:r:shell:s0 /system/bin/cmd audio set-device-volume 3 "$mv_want" 2 >/dev/null 2>&1
+		log "supervisor: Android media volume set to $mv_want/15 on the speaker (dumpsys audio unreadable: no snapshot)"
+		return
+	fi
+	mv_ids=" 2 "
+	if [ ! -e "$T/fedora-media-volume-nobt" ]; then
+		for a in $(echo "$mv_out" | awk '$1=="act"{print $2}'); do
+			case "$a" in ''|*[!0-9a-fA-F]*) continue;; esac
+			d=$((0x$a)); case "$mv_ids" in *" $d "*) ;; *) mv_ids="$mv_ids$d ";; esac
+		done
+	fi
+	if [ ! -e "$MV_SNAP" ]; then
+		: > "$MV_SNAP.tmp"
+		echo "$mv_out" | awk '$1=="cur"{print $2, $3}' | while read -r h v; do
+			case "$h" in ''|*[!0-9a-fA-F]*) continue;; esac
+			case "$v" in ''|*[!0-9]*) continue;; esac
+			d=$((0x$h)); case "$mv_ids" in *" $d "*) echo "$d $v" >> "$MV_SNAP.tmp";; esac
+		done
+		mv -f "$MV_SNAP.tmp" "$MV_SNAP"
+		log "supervisor: media volume snapshot (device-decimal index): $(tr '\n' ';' < "$MV_SNAP")"
+	else
+		log "supervisor: media volume snapshot from an unrestored earlier session kept: $(tr '\n' ';' < "$MV_SNAP")"
+	fi
+	# only devices that have a snapshotted value are changed (so every change can be restored)
+	while read -r d v; do
+		[ -n "$d" ] || continue
+		[ "$v" = "$mv_want" ] && continue
+		timeout -s KILL 10 runcon u:r:shell:s0 /system/bin/cmd audio set-device-volume 3 "$mv_want" "$d" >/dev/null 2>&1
+		log "supervisor: Android media volume device $d: $v -> $mv_want/15"
+	done < "$MV_SNAP"
+}
+mv_restore() {
+	[ -f "$MV_SNAP" ] || return 0
+	while read -r d v; do
+		[ -n "$d" ] || continue
+		timeout -s KILL 10 runcon u:r:shell:s0 /system/bin/cmd audio set-device-volume 3 "$v" "$d" >/dev/null 2>&1
+	done < "$MV_SNAP"
+	mv_out=$(mv_dump); mv_ok=1
+	while read -r d v; do
+		[ -n "$d" ] || continue
+		h=$(printf '%x' "$d")
+		now=$(echo "$mv_out" | awk -v h="$h" '$1=="cur" && $2==h {print $3; exit}')
+		[ "$now" = "$v" ] || { mv_ok=0; log "supervisor: media volume restore device $d: wanted $v reads '$now'"; }
+	done < "$MV_SNAP"
+	if [ "$mv_ok" = 1 ]; then rm -f "$MV_SNAP"; log "supervisor: Android media volume restored and verified"; else log "supervisor: media volume restore incomplete; snapshot kept"; fi
+}
+# 2026-10-12 batch2 item 13: audioserver survives the zygote restart but AudioService + the BT stack do not, so BT outputs
+# audioserver learned during the session stay "available" forever (proven live: STRATEGY_MEDIA -> a2dp of buds that were not
+# connected; the Termux PA tracks stayed active on that dead output). Disabling BT while system_server is still alive makes
+# AudioService withdraw them the normal way. Re-enabled after the zygote restart. Opt-out: touch $T/no-audio-btcycle
+bt_out_present() {
+	timeout -s KILL 15 runcon u:r:shell:s0 /system/bin/dumpsys media.audio_policy 2>/dev/null \
+		| grep -Eq 'AUDIO_DEVICE_OUT_(BLUETOOTH_A2DP|BLUETOOTH_SCO_HEADSET|BLE_HEADSET), @:[0-9A-Fa-f]'
+}
+
+# 2026-10-12 batch2b (item 13, evidence 2026-10-12 15:26:49): the pre-zygote BT cycle above NEVER ran because system_server is
+# already dead by then. The final screen_off_timeout restore (inside fedora-restore.sh, 2147483647 -> 120000) puts an idle
+# Android to sleep at once; ColorFade then creates a SurfaceControl against the placeholder/just-restarted SF and system_server
+# dies (FATAL EXCEPTION PowerManagerService DEAD_OBJECT, 15:26:49.58), 0.1 s before the guard, so `settings get` found no
+# settings service. The real mechanism is not BT-side at all: audioserver survives the framework restart and keeps the BT
+# outputs it was given; the NEW AudioService only knows what the BT stack announces and its makeAvailable then fails
+# ("APM failed to make available A2DP/LE Audio device ... error=1", 15:27:12-14) -> stuck sink. So the cure runs AFTER the
+# zygote restart (audio_heal below) and the pre-zygote guard is now diagnostics only.
+# bt_diag TAG: read-only, every call bounded by timeout -s KILL, logs what the guard/heal would see. Never fails the caller.
+bt_diag() {
+	_d0=$(date +%s)
+	_po=$(timeout -s KILL 15 runcon u:r:shell:s0 /system/bin/dumpsys media.audio_policy 2>/dev/null); _prc=$?
+	_pn=$(echo "$_po" | grep -Ec 'AUDIO_DEVICE_OUT_(BLUETOOTH_A2DP|BLUETOOTH_SCO_HEADSET|BLE_HEADSET), @:[0-9A-Fa-f]')
+	_bo=$(timeout -s KILL 8 runcon u:r:shell:s0 /system/bin/settings get global bluetooth_on 2>&1); _brc=$?
+	_bo=$(echo "$_bo" | head -c 60 | tr '\n' ' ')
+	log "supervisor: BT diag [$1]: policy_dump_rc=$_prc policy_bt_out_lines=$_pn bluetooth_on='$_bo'(rc=$_brc) system_server_pid='$(pidof system_server 2>/dev/null)' audioserver=$(getprop init.svc.audioserver) sf=$(getprop init.svc.surfaceflinger) boot_completed=$(getprop sys.boot_completed) took $(( $(date +%s) - _d0 ))s"
+}
+BT_POLICY_RE='AUDIO_DEVICE_OUT_(BLUETOOTH_A2DP|BLUETOOTH_SCO_HEADSET|BLE_HEADSET), @:[0-9A-Fa-f]'
+# audio_heal: after the zygote restart + boot_completed. If audioserver still lists BT outputs (with an address) that the new
+# AudioService does not own (or its make-available failed), restart audioserver (AudioService re-registers what it knows via
+# onAudioServerDied -> onRestoreDevices; verified as strings in services.jar) and kill the Android-side PulseAudio, then bounce BT
+# once so the BT stack re-announces the buds to the (now consistent) AudioService; the existing "Bluetooth re-enabled" block
+# turns BT back on. Runs only when THIS supervisor restarted zygote (ZR=1) with SF up and no compositor, at most once per
+# session, every wait bounded and killed with -s KILL. Never uses BlueZ tools. Watchdog/restore-only recovery does not reach
+# this code (stale route stays until the manual device-apply.sh audio-repair). Opt-outs: $T/no-audio-heal (all of it; the old
+# $T/no-audio-btcycle also disables it) and $T/no-audio-heal-btcycle (heal without the BT bounce).
+audio_heal() {
+	if [ "${ZR:-}" != 1 ]; then log "supervisor: audio heal: skipped (zygote was not restarted by this supervisor)"; return 0; fi
+	if [ -e "$T/no-audio-heal" ] || [ -e "$T/no-audio-btcycle" ]; then log "supervisor: audio heal: skipped (opt-out flag present)"; return 0; fi
+	if [ "$(getprop init.svc.surfaceflinger)" != running ] || [ -n "$(pidof gnome-shell 2>/dev/null)" ]; then
+		log "supervisor: audio heal: skipped (SurfaceFlinger not running or compositor still alive)"; return 0
+	fi
+	# audit 2026-10-12: stay well inside the watchdog restoring budget (900 s); the manual audio-repair remains the cure
+	if [ -n "${RS_T0:-}" ] && [ $(( $(mono) - RS_T0 )) -gt 420 ]; then
+		log "supervisor: audio heal: skipped (restore phase already $(( $(mono) - RS_T0 ))s old, budget 900 s)"; return 0
+	fi
+	h=0
+	while [ "$h" -lt 90 ] && [ "$(getprop sys.boot_completed)" != 1 ]; do sleep 1; h=$((h + 1)); done
+	DA=""; a=0
+	while [ "$a" -lt 20 ]; do
+		DA=$(timeout -s KILL 15 runcon u:r:shell:s0 /system/bin/dumpsys audio 2>/dev/null)
+		case "$DA" in *"Connected devices:"*) break;; esac
+		DA=""; sleep 2; a=$((a + 1))
+	done
+	if [ -z "$DA" ]; then log "supervisor: audio heal: AudioService not answering after boot_completed wait ${h}s + ${a} tries: NO action"; bt_diag heal-noaudioservice; return 0; fi
+	bt_diag post-zygote
+	PO=$(timeout -s KILL 15 runcon u:r:shell:s0 /system/bin/dumpsys media.audio_policy 2>/dev/null)
+	pol=$(echo "$PO" | grep -E "$BT_POLICY_RE" | sort -u)
+	if [ -z "$pol" ]; then log "supervisor: audio heal: policy lists no BT output with an address: nothing stale"; return 0; fi
+	inv=$(echo "$DA" | awk '/Connected devices:|APM Connected device:/{f=1;next} /^[ \t]*$/{f=0} /Preferred devices/{f=0} f')
+	invbt=$(echo "$inv" | grep -Eic 'bt_|ble_|bluetooth|type:0x(80|20|10|100|200|20000000)[^0-9a-fA-F]')
+	fails=$(echo "$DA" | grep -c 'APM failed to make available')
+	log "supervisor: audio heal: policy BT outputs [$(echo "$pol" | tr -s ' \t' ' ' | tr '\n' ';' | cut -c1-300)] AudioService BT inventory lines=$invbt APM-make-available-failures=$fails inventory=[$(echo "$inv" | head -4 | tr -s ' \t\n' ' ' | cut -c1-300)]"
+	if [ "$invbt" -gt 0 ] && [ "$fails" -eq 0 ]; then log "supervisor: audio heal: AudioService owns the BT outputs: not stale, no action"; return 0; fi
+	log "supervisor: audio heal: STALE BT route (policy has BT outputs the new AudioService does not own): restarting audioserver"
+	pkill -9 -x pulseaudio 2>/dev/null
+	timeout -s KILL 10 runcon u:r:shell:s0 /system/bin/stop audioserver >/dev/null 2>&1
+	sleep 2
+	timeout -s KILL 10 runcon u:r:shell:s0 /system/bin/start audioserver >/dev/null 2>&1
+	n=0
+	while [ "$n" -lt 30 ] && [ "$(getprop init.svc.audioserver)" != running ]; do sleep 1; n=$((n + 1)); done
+	if [ "$(getprop init.svc.audioserver)" != running ]; then
+		timeout -s KILL 10 runcon u:r:shell:s0 /system/bin/start audioserver >/dev/null 2>&1; sleep 5
+		log "supervisor: audio heal: WARNING audioserver not running after ${n}s; second start issued (init.svc.audioserver=$(getprop init.svc.audioserver))"
+	fi
+	sleep 6
+	c=0; left=1
+	while [ "$c" -lt 8 ]; do
+		timeout -s KILL 15 runcon u:r:shell:s0 /system/bin/dumpsys media.audio_policy 2>/dev/null | grep -Eq "$BT_POLICY_RE" || { left=0; break; }
+		sleep 2; c=$((c + 1))
+	done
+	if [ "$left" = 0 ]; then log "supervisor: audio heal: audioserver up (${n}s), stale BT outputs withdrawn (${c} re-checks)"
+	else log "supervisor: audio heal: WARNING audioserver restarted but policy still lists BT outputs (AudioService may have re-registered a real connected device)"; fi
+	if [ -n "${RS_T0:-}" ] && [ $(( $(mono) - RS_T0 )) -gt 600 ]; then
+		log "supervisor: audio heal: BT bounce skipped (restore phase already $(( $(mono) - RS_T0 ))s old, budget 900 s)"
+	elif [ ! -e "$T/no-audio-heal-btcycle" ]; then
+		bo=$(timeout -s KILL 8 runcon u:r:shell:s0 /system/bin/settings get global bluetooth_on 2>/dev/null)
+		if [ "$bo" = 1 ]; then
+			echo 1 > "$T/.fedora-bt-cycled"
+			timeout -s KILL 20 runcon u:r:shell:s0 /system/bin/cmd bluetooth_manager disable >/dev/null 2>&1
+			w=0
+			while [ "$w" -lt 15 ] && [ "$(timeout -s KILL 8 runcon u:r:shell:s0 /system/bin/settings get global bluetooth_on 2>/dev/null)" = 1 ]; do sleep 1; w=$((w + 1)); done
+			log "supervisor: audio heal: BT bounced so the buds are re-announced (off after ${w}s); re-enable follows in the Bluetooth section"
+		else
+			log "supervisor: audio heal: BT bounce skipped (bluetooth_on='$bo')"
+		fi
+	else
+		log "supervisor: audio heal: BT bounce skipped (no-audio-heal-btcycle flag)"
+	fi
+	return 0
+}
+# mv_late (item 2, 2026-10-12): the buds reconnect ~15 s after the framework restart and the BT app pushes their own AVRCP
+# absolute volume (index 150) through setStreamVolume, overwriting the restored bt_a2dp slot (seen: restored 6 at 15:27:11.4,
+# overwritten 15:27:12.3/12.8). Once an output device from the snapshot is active again, set the non-speaker slots once more.
+# Bounded: <=45 s wait, then one re-apply + verify. MV_LATE is captured from the snapshot just before mv_restore.
+mv_late() {
+	[ -n "${MV_LATE:-}" ] || return 0
+	[ -e "$T/fedora-media-volume-nobt" ] && return 0
+	w=0; hit=""
+	while [ "$w" -lt 45 ]; do
+		mo=$(mv_dump)
+		for a in $(echo "$mo" | awk '$1=="act"{print $2}'); do
+			case "$a" in ''|*[!0-9a-fA-F]*) continue;; esac
+			d=$((0x$a))
+			echo "$MV_LATE" | awk -v d="$d" '$1==d{f=1} END{exit !f}' && { hit=1; break; }
+		done
+		[ -n "$hit" ] && break
+		sleep 3; w=$((w + 3))
+	done
+	if [ -z "$hit" ]; then log "supervisor: late media volume: no snapshotted BT device became active within ${w}s (nothing re-applied)"; return 0; fi
+	sleep 6   # let the reconnect AVRCP volume exchange finish first
+	echo "$MV_LATE" | while read -r d v; do
+		[ -n "$d" ] || continue
+		timeout -s KILL 10 runcon u:r:shell:s0 /system/bin/cmd audio set-device-volume 3 "$v" "$d" >/dev/null 2>&1 </dev/null
+	done
+	mo=$(mv_dump); ok=1
+	for pair in $(echo "$MV_LATE" | tr ' ' ':' ); do
+		d=${pair%%:*}; v=${pair##*:}
+		h=$(printf '%x' "$d"); now=$(echo "$mo" | awk -v h="$h" '$1=="cur" && $2==h {print $3; exit}')
+		[ "$now" = "$v" ] || ok=0
+		log "supervisor: late media volume device $d: wanted $v reads '$now'"
+	done
+	[ "$ok" = 1 ] && log "supervisor: late media volume re-applied and verified after ${w}s" || log "supervisor: late media volume re-applied, verify mismatch (see above)"
+	return 0
+}
 TX_AUDIO=/data/data/com.termux/files/home/fedora-audio-bridge.sh
 AWPID=""
 if [ ! -e "$T/no-audio-bridge" ] && [ -f "$TX_AUDIO" ]; then
@@ -332,35 +770,15 @@ if [ ! -e "$T/no-audio-bridge" ] && [ -f "$TX_AUDIO" ]; then
 	else
 		log "supervisor: WARNING Termux audio bridge NOT answering after $ab_try try/tries — audio will be silent"
 	fi
-	# 2026-09-27 UN-AUDITED: Android STREAM_MUSIC speaker volume was 2/15 mid-session (the entire PulseAudio
-	# chain was 100% — the attenuation was Android-side, and the rocker is grabbed by GNOME during a session,
-	# so Android media volume is unreachable from GNOME). Pin it to max every session; persists in Android
-	# otherwise. Pure AudioManager service call (cmd audio): no UI, no window activity, safe with SF stopped.
-	av_now=$(runcon u:r:shell:s0 /system/bin/cmd audio get-stream-volume 3 2>/dev/null | awk 'END{print $NF}' | tr -dc 0-9)
-	case "$av_now" in ''|*[!0-9]*) av_now=0;; esac
-	if [ "$av_now" -lt 15 ]; then
-		runcon u:r:shell:s0 /system/bin/cmd audio set-device-volume 3 15 2 >/dev/null 2>&1
-		log "supervisor: Android media volume pinned to 15/15 (was $av_now)"
-	fi
+	# 2026-09-27/2026-10-12: pin Android media volume (default MAX 15 per user 2026-10-12; override file
+	# $T/fedora-media-volume 0-15; $T/fedora-media-volume-nobt = speaker only). Snapshot + restore: see mv_pin/mv_restore.
+	mv_pin
 	# 2026-09-28 (doc 11 §AE): mid-session audio watchdog. Termux module-aaudio-sink can deadlock in AAudioStream_close
 	# (seen live 09:51:27: daemon listens on 4713 but never answers -> silent for the rest of the session). Every 20 s
 	# check it answers; after 2 misses re-trigger the bridge (its wrapper now force-kills a daemon that does not answer).
 	# The chroot parec|pacat loop reconnects by itself. Killed (-9) at teardown; exits when the supervisor dies.
-	(
-		miss=0
-		while kill -0 "$SPID" 2>/dev/null; do
-			sleep 20
-			if audio_ok; then miss=0; continue; fi
-			miss=$((miss + 1))
-			[ "$miss" -lt 2 ] && continue
-			log "supervisor: audio watchdog: Termux PulseAudio not answering (2 checks) — re-triggering the bridge"
-			timeout 15 runcon u:r:shell:s0 /system/bin/am startservice --user 0 -n com.termux/com.termux.app.RunCommandService \
-				-a com.termux.RUN_COMMAND --es com.termux.RUN_COMMAND_PATH "$TX_AUDIO" --ez com.termux.RUN_COMMAND_BACKGROUND true \
-				>/dev/null 2>&1
-			miss=0
-			sleep 20
-		done
-	) &
+	# 2026-11-25: v2 watchdog (longer timeout, 3 misses, keeps PulseAudio protected) — see audio-watchdog2.sh
+	sh "$T/audio-watchdog2.sh" "$SPID" "$R" "$TX_AUDIO" &
 	AWPID=$!
 	log "supervisor: audio watchdog pid $AWPID"
 fi
@@ -392,18 +810,31 @@ fi
 # on screen, its timeout removal started a WM transition that can never finish with SF stopped -> BLASTSync timeout ->
 # SurfaceControl DEAD_OBJECT -> system_server died (10:31:37). Wait (max 6 s) until no Toast window is left, then let
 # the removal transition settle 1 s.
+# audit F06: each query is time-bounded and the whole wait is wall-clock bounded; a query that fails or times out is
+# "unknown", never "no toast". If absence is not confirmed, abort before SF is stopped.
+toast_state() {   # 0 = toast present, 1 = confirmed absent, 2 = unknown (query failed/timed out)
+	_o=$(timeout 5 runcon u:r:shell:s0 /system/bin/dumpsys window windows 2>/dev/null) || return 2
+	[ -n "$_o" ] || return 2
+	echo "$_o" | grep -qE "Window[{][0-9a-f]+ u0 Toast[}]" && return 0
+	return 1
+}
 tw=0
-while [ "$tw" -lt 12 ] && runcon u:r:shell:s0 /system/bin/dumpsys window windows 2>/dev/null | grep -qE "Window[{][0-9a-f]+ u0 Toast[}]"; do
+tdl=$(( $(mono) + 12 ))
+toast_state; tst=$?
+while [ "$tst" != 1 ] && [ "$(mono)" -lt "$tdl" ]; do
 	sleep 0.5; tw=$((tw + 1))
+	toast_state; tst=$?
 done
-if [ "$tw" -gt 0 ]; then
+if [ "$tst" = 1 ] && [ "$tw" -gt 0 ]; then
 	sleep 1
-	if runcon u:r:shell:s0 /system/bin/dumpsys window windows 2>/dev/null | grep -qE "Window[{][0-9a-f]+ u0 Toast[}]"; then
-		log "supervisor: WARNING a Toast window is still up after 6 s — stopping SF anyway"
-	else
-		log "supervisor: waited for Android toast(s) to clear before stopping SF ($tw x 0.5 s + 1 s settle)"
-	fi
+	toast_state; tst=$?
 fi
+if [ "$tst" != 1 ]; then
+	abort_before_sf "Android window state not settled (toast state=$tst: 0=toast still up, 2=dumpsys unavailable) after ~12 s"
+fi
+[ "$tw" -gt 0 ] && log "supervisor: waited for Android toast(s) to clear before stopping SF ($tw checks + 1 s settle)"
+phase sf-stopped 150
+sh "$T/fedora-session-ime.sh" verify || abort_before_sf "inert Android IME safety state changed"
 runcon_shell stop surfaceflinger
 log "supervisor: surfaceflinger stopped (panel vrr=[$(cat /sys/class/lcd/panel/vrr 2>/dev/null)])"
 
@@ -462,14 +893,82 @@ log "supervisor: Android Wi-Fi handed to Fedora"
 # existing registrations on this Android version), and fedora-restore.sh's
 # start-surfaceflinger re-registers the real names before this is killed.
 SFSENTINEL_PID=""
-if [ -x "$T/sfsentinel" ]; then
-	setsid runcon u:r:surfaceflinger:s0 "$T/sfsentinel" >/dev/null 2>&1 &
-	SFSENTINEL_PID=$!
-	echo -1000 > /proc/$SFSENTINEL_PID/oom_score_adj 2>/dev/null
-	log "supervisor: sfsentinel placeholder started (pid $SFSENTINEL_PID, domain surfaceflinger)"
-else
-	log "supervisor: WARNING $T/sfsentinel missing — SF-name binder calls will hang while SF is stopped (watchdog/root-loss risk)"
+setsid runcon u:r:surfaceflinger:s0 "$T/sfsentinel" >/dev/null 2>&1 &
+SFSENTINEL_PID=$!
+echo -1000 > /proc/$SFSENTINEL_PID/oom_score_adj 2>/dev/null
+log "supervisor: sfsentinel placeholder started (pid $SFSENTINEL_PID, domain surfaceflinger)"
+# audit F04: the placeholder must be alive AND have registered the SurfaceFlinger name before HWC goes down. If not,
+# hand Android back now through the shared restore (HWC still up, nothing else stopped yet except SF/Wi-Fi).
+sw=0
+while [ "$sw" -lt 6 ]; do
+	sleep 1
+	kill -0 "$SFSENTINEL_PID" 2>/dev/null || break
+	runcon u:r:shell:s0 /system/bin/service check SurfaceFlinger 2>/dev/null | grep -q ": found" && break
+	sw=$((sw + 1))
+done
+if ! kill -0 "$SFSENTINEL_PID" 2>/dev/null || ! runcon u:r:shell:s0 /system/bin/service check SurfaceFlinger 2>/dev/null | grep -q ": found"; then
+	log "supervisor: ABORT — sfsentinel placeholder not running/registered after ${sw}s; handing Android back (HWC is still up, so SurfaceFlinger is simply started again — the shared restore cannot be used here: HWC holds DRM master)"
+	phase restoring 900
+	[ -n "$AWPID" ] && kill -9 "$AWPID" 2>/dev/null
+	[ -n "$IHON" ] && { sh "$T/input-hide.sh" off; IHON=""; }
+	sfok=0
+	for sfa in 1 2 3; do
+		runcon_shell start surfaceflinger
+		sfw=0
+		while [ "$sfw" -lt 15 ] && [ "$(getprop init.svc.surfaceflinger)" != "running" ]; do sleep 1; sfw=$((sfw + 1)); done
+		[ "$(getprop init.svc.surfaceflinger)" = "running" ] && { sfok=1; break; }
+		runcon_shell stop surfaceflinger
+		sleep 2
+	done
+	if [ "$sfok" != 1 ]; then
+		# Keep the existing placeholder path and watchdog recovery armed until Android returns.
+		log "supervisor: sentinel-abort: SurfaceFlinger did NOT start after 3 attempts — running the shared restore (it stops HWC, retakes DRM master, restarts HWC + SF); placeholder kept until SF is up"
+		sh "$T/fedora-restore.sh"
+		log "supervisor: sentinel-abort: shared restore rc=$? (sf=$(getprop init.svc.surfaceflinger)); hardware fallback POWER + VOL DOWN ~10 s"
+		exit 1
+	fi
+	kill -9 "$SFSENTINEL_PID" 2>/dev/null
+	kill_sentinel
+	# SF was stopped and restarted under a live system_server: replay surfaceflinger.rc "onrestart restart zygote"
+	runcon_shell stop zygote
+	sleep 2
+	runcon_shell start zygote
+	zw=0
+	while [ "$zw" -lt 60 ] && [ "$(getprop init.svc.zygote)" != "running" ]; do sleep 1; zw=$((zw + 1)); done
+	sleep 5
+	runcon_shell stop bootanim
+	runcon u:r:shell:s0 /system/bin/cmd power set-wakelock release FULL_WAKE_LOCK >/dev/null 2>&1
+	runcon u:r:shell:s0 /system/bin/cmd power suppress-ambient-display fedora-session false >/dev/null 2>&1
+	st=0
+	while [ -f "$T/.fedora-android-settings" ] && [ "$st" -lt 6 ]; do
+		sleep 5
+		sh "$T/fedora-android-settings.sh" restore final && break
+		st=$((st + 1))
+	done
+	if [ -f "$T/.wifi-svc-disabled" ]; then
+		bw=0
+		while [ "$bw" -lt 90 ] && [ "$(getprop sys.boot_completed)" != "1" ]; do sleep 1; bw=$((bw + 1)); done
+		wt=0
+		while [ "$wt" -lt 8 ]; do
+			sleep 4
+			timeout 20 runcon u:r:shell:s0 /system/bin/svc wifi enable
+			sleep 2
+			case "$(runcon u:r:shell:s0 /system/bin/settings get global wifi_on 2>/dev/null)" in 1|2) break;; esac
+			wt=$((wt + 1))
+		done
+		rm -f "$T/.wifi-svc-disabled"
+	fi
+	[ -n "$PGPID" ] && { kill "$PGPID" 2>/dev/null; sleep 1; kill -9 "$PGPID" 2>/dev/null; }
+	if [ ! -e "$T/.fedora-session-ime" ] && [ ! -e "$T/.fedora-android-settings" ]; then
+		kill -9 "$WPID" 2>/dev/null
+		rm -f "$PH"
+	else
+		log "supervisor: early post-SF recovery incomplete; snapshots and watchdog retained"
+	fi
+	log "supervisor: sentinel-abort recovery done (sf=$(getprop init.svc.surfaceflinger) zygote=$(getprop init.svc.zygote))"
+	exit 1
 fi
+log "supervisor: sfsentinel placeholder verified (pid alive, SurfaceFlinger name registered, ${sw}s)"
 
 runcon_shell stop vendor.hwcomposer-3-2
 elapsed=0
@@ -503,17 +1002,23 @@ chroot "$R" /bin/sh -c 'export PATH=/usr/bin:/usr/sbin; mkdir -p /run/xdg /tmp/.
 # AHardwareBuffer_allocate + gbm_surface_create/destroy PASS, 3 buffers,
 # numFds=3 numInts=60 matching the documented gralloc_extra shape). No new
 # sepolicy needed — this is standard, precedented access, not a policy change.
+rm -f "$R/tmp/.gnome-dp-exit"
 setsid runcon u:r:untrusted_app:s0 chroot "$R" /bin/bash /root/gnome-shell-session-runner.sh >> "$T/gnome-shell-session.log" 2>&1 &
 CPID=$!
 log "supervisor: runner launched, pgid $CPID"
+DPHPID=""
+if [ -x "$T/session-dp-hotplug.sh" ]; then
+    sh "$T/session-dp-hotplug.sh" >> "$T/session-dp-hotplug.log" 2>&1 &
+    DPHPID=$!
+    log "supervisor: session hotplug worker pid $DPHPID"
+fi
+phase run 0
 echo -1000 > /proc/$SPID/oom_score_adj 2>/dev/null   # after the runner fork: GNOME keeps its default
 
 (
 	sleep $((MINS * 60))
 	log "supervisor: time-box of ${MINS}m reached — ending session"
-	kill -KILL -- -"$CPID" 2>/dev/null
-	kill -KILL "$CPID" 2>/dev/null
-	kill_compositors
+	stop_gnome_cleanly
 ) &
 TPID=$!
 
@@ -537,10 +1042,18 @@ if [ -f "$T/android-bridge.sh" ] && [ ! -e "$T/no-android-bridge" ]; then
 fi
 # 2026-09-27: USB host support (device log + Android-mounted drives shown in GNOME Files). Opt-out: $T/no-usb-watch
 UWPID=""
-if [ -f "$T/usb-watch.sh" ] && [ ! -e "$T/no-usb-watch" ]; then
-	sh "$T/usb-watch.sh" $$ >> "$T/usb-watch.log" 2>&1 &
-	UWPID=$!
-	log "supervisor: usb watcher pid $UWPID"
+# 2026-11-22: event-driven replacement (no polling): /usr/local/sbin/fedora-usb-hotplug.py in the chroot, as root;
+# also regroups USB serial adapters to dialout. usb-watch.sh (5 s poll) stays as the fallback.
+if [ ! -e "$T/no-usb-watch" ]; then
+	if [ -f "$R/usr/local/sbin/fedora-usb-hotplug.py" ] && [ -x "$R/usr/bin/python3" ]; then
+		chroot "$R" /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/bin /usr/bin/python3 -u /usr/local/sbin/fedora-usb-hotplug.py $$ >> "$T/usb-watch.log" 2>&1 &
+		UWPID=$!
+		log "supervisor: usb hotplug (event-only) pid $UWPID"
+	elif [ -f "$T/usb-watch.sh" ]; then
+		sh "$T/usb-watch.sh" $$ >> "$T/usb-watch.log" 2>&1 &
+		UWPID=$!
+		log "supervisor: usb watcher (polling fallback) pid $UWPID"
+	fi
 fi
 # 2026-09-27 UN-AUDITED: input janitor — EVIOCGRAB every /dev/input node Android could still read.
 # Why: a single MotionEvent reaching Android mid-session ANRs the (frozen) SystemUI gesture monitors,
@@ -575,6 +1088,7 @@ gs_pid() {
 		sleep 5
 		n=$((n + 1))
 		reason=""
+		[ -f "$T/.fedora-exit-pending-$SPID" ] && reason="deferred exit; waiting for safe external shutdown"
 		[ -f "$R/tmp/.fedora-panic" ] && reason="panic chord (VOL UP + VOL DOWN held)"
 		if [ -z "$reason" ] && [ $((n % 3)) -eq 0 ]; then
 			GS=$(gs_pid)
@@ -625,6 +1139,16 @@ gs_pid() {
 				log "monitor: pref 21000 routing rule was flushed (Android framework restart?) — re-added"
 			fi
 		fi
+		# RUN18-NET: NPMS may replace the background chain on policy changes; re-allow the tab uids (every ~60 s).
+		if [ -z "$reason" ] && [ $((n % 12)) -eq 0 ] && [ -e "$R/usr/local/etc/session-nonroot" ]; then
+			for nu in 41000 60002; do
+				case "$(timeout 3 $NETC get-background-networking-enabled-for-uid $nu 2>/dev/null)" in
+				*deny*)
+					timeout 3 $NETC set-background-networking-enabled-for-uid $nu true >/dev/null 2>&1
+					log "monitor: netd background allow for uid $nu was lost - re-applied: $(timeout 3 $NETC get-background-networking-enabled-for-uid $nu 2>/dev/null)" ;;
+				esac
+			done
+		fi
 		if [ $((n % 60)) -eq 0 ]; then
 			for f in "$R"/gnome-shell-attempt.log "$R"/gsd-*.log "$R"/fake-*.log "$R"/gnome-peripherals.log \
 					"$R"/dbus-system.log "$R"/audio-bridge-loop.log "$T/gnome-shell-session.log"; do
@@ -638,10 +1162,8 @@ gs_pid() {
 		if [ -n "$reason" ]; then
 			log "monitor: ENDING SESSION — $reason"
 			rm -f "$R/tmp/.fedora-panic"
-			kill -KILL -- -"$CPID" 2>/dev/null
-			kill -KILL "$CPID" 2>/dev/null
-			kill_compositors
-			exit 0
+			if stop_gnome_cleanly; then exit 0; fi
+			sleep 5
 		fi
 	done
 ) &
@@ -651,6 +1173,8 @@ echo -1000 > /proc/$MONPID/oom_score_adj 2>/dev/null
 wait "$CPID"
 RC=$?
 log "supervisor: wait returned rc=$RC — cleanup begins"
+touch "$R/tmp/.gnome-dp-exit"
+stop_session_hotplug
 # 2026-09-25: reap anything left in the runner group (input-hotplug loop) on early exit too.
 kill -KILL -- -"$CPID" 2>/dev/null
 # SIGKILL: these subshells inherit the supervisor's `trap "" TERM`, so plain kill did nothing and a
@@ -663,16 +1187,26 @@ pkill -9 -f scid=6e6f7630 2>/dev/null
 pkill -9 -f scid=6d696330 2>/dev/null   # 2026-09-28 (§AE): Android mic server, same reason
 [ -n "$UWPID" ] && kill -9 "$UWPID" 2>/dev/null
 [ -n "$AWPID" ] && kill -9 "$AWPID" 2>/dev/null   # 2026-09-28 audio watchdog (§AE)
+# 2026-10-12 batch2 item 13: the Termux PulseAudio (bridge daemon, Android side) holds AAudio tracks on whatever output was
+# routed; end it before the BT cycle/zygote restart (next session start launches a fresh one; a long-lived one also wedged
+# in AAudioStream_close, doc 11 AE). Only the Android-side process named pulseaudio; the chroot runs pipewire-pulse.
+[ ! -e "$T/no-audio-btcycle" ] && pkill -9 -x pulseaudio 2>/dev/null
 [ -n "$IJPID" ] && kill -9 "$IJPID" 2>/dev/null   # 2026-09-27 input janitor (fd close auto-releases its grabs)
 # $R/run is a shared mount: the watcher's drive binds propagate back here and would keep the USB drive busy
 grep " $R/run/media/root/" /proc/mounts | awk '{print $2}' | while read -r m; do sync; umount -l "$m" 2>/dev/null && log "supervisor: drive bind $m released"; done
-# Take down the placeholder (harmless while real SF is still stopped; restore
-# below brings the real one up first and lets it re-register its own names).
-[ -n "$SFSENTINEL_PID" ] && { timeout 2 pkill -9 -x sfsentinel 2>/dev/null; kill -9 "$SFSENTINEL_PID" 2>/dev/null; }
-log "supervisor: sfsentinel dismissed"
-log "supervisor: dismissing watchdog ($WPID)"
-kill -9 "$WPID" 2>/dev/null
-log "supervisor: watchdog dismissed"
+# audit F02: the sfsentinel placeholder is NOT killed here. It must stay up while HWC/SF are restarted; the shared
+# restore dismisses it only after the real SurfaceFlinger is confirmed running (and keeps it if that fails).
+# Retain watchdog through IME/settings final verification, including zygote restart.
+# A live supervisor owns restore; a dead or hung one leaves recovery to the watchdog.
+phase restoring 900
+RS_T0=$(mono)   # audit 2026-10-12: audio_heal checks how much of the 900 s restoring budget is left
+log "supervisor: watchdog retained until settings and IME recovery verified"
+# batch10b (2026-10-12): fedora-restore.sh does not know about the Mullvad tunnel. If wg0 survived the
+# compositor exit, tear it down BEFORE the shared restore: idempotent, ip-only, and bounded to 10 s of
+# the 900 s restoring budget. A missing file (batch10 not installed) or any failure is non-fatal.
+mrc=0
+timeout -s KILL 10 sh "$T/mullvad-down.sh" 2>/dev/null || mrc=$?
+[ "$mrc" = 0 ] || log "supervisor: mullvad-down rc=$mrc (non-fatal; adb recovery: sh /data/local/tmp/mullvad-down.sh)"
 log "supervisor: invoking shared restore (F14)"
 # 2026-09-26 audit #3: an aborted restore (master held / HWC down) used to be final. Retry it; each attempt
 # escalates on its own (kills chroot card0 holders, restarts HWC).
@@ -689,7 +1223,7 @@ log "supervisor: compositor exited rc=$RC — restore returned rc=$rrc after $ra
 # Belt-and-suspenders: the restore's start surfaceflinger re-registers the real
 # names (overwriting any lingering placeholder). If the stub somehow survived,
 # remove it ONLY after SF is confirmed back so the real registration wins.
-[ -n "$SFSENTINEL_PID" ] && { timeout 2 pkill -9 -x sfsentinel 2>/dev/null; }
+[ -n "$SFSENTINEL_PID" ] && [ "$(getprop init.svc.surfaceflinger)" = "running" ] && { kill_sentinel; }
 
 # 2026-09-24 (sfsentinel v2): the stub now ANSWERS createDisplayEventConnection,
 # so system_server/apps survive the session holding a fake vsync channel that
@@ -700,6 +1234,8 @@ log "supervisor: compositor exited rc=$RC — restore returned rc=$rrc after $ra
 # 43 such framework restarts in the 2026-09-24 21:47 session, so this does not
 # lapse root. Only when the stub ran and SF is really up; bootanim cleared after.
 if [ -n "$SFSENTINEL_PID" ] && [ "$(getprop init.svc.surfaceflinger)" = "running" ]; then
+	# 2026-10-12 batch2b: diagnostics only (the old pre-zygote BT cycle could not run: system_server is dead here, see bt_diag).
+	bt_diag pre-zygote
 	log "supervisor: restarting zygote so framework re-binds to the real SF (sfsentinel v2 fake channels)"
 	runcon_shell stop zygote
 	sleep 2
@@ -709,6 +1245,7 @@ if [ -n "$SFSENTINEL_PID" ] && [ "$(getprop init.svc.surfaceflinger)" = "running
 	sleep 5
 	runcon_shell stop bootanim
 	log "supervisor: zygote restart done (init.svc.zygote=$(getprop init.svc.zygote) after ${zw}s, sf=$(getprop init.svc.surfaceflinger))"
+	ZR=1
 	# input hide off first (its mount died with the old system_server; this stops the watcher), then the ghost
 	[ -n "$IHON" ] && { sh "$T/input-hide.sh" off; IHON=""; log "supervisor: input hide off ($(tail -1 "$T/input-hide.log" 2>/dev/null))"; }
 	# pogo ghost goes only now, with SF and the framework back (a config change here is rendered normally)
@@ -718,9 +1255,14 @@ fi
 st=0
 while [ -f "$T/.fedora-android-settings" ] && [ "$st" -lt 6 ]; do
 	sleep 5
-	sh "$T/fedora-android-settings.sh" restore && break
+	sh "$T/fedora-android-settings.sh" restore final && break
 	st=$((st + 1))
 done
+# 2026-10-12 batch2b item 13: clear the stale BT route (before the volume restore, so restored values are applied to the final audioserver)
+audio_heal
+MV_LATE=$(awk '$1!=2 && $1!=""' "$MV_SNAP" 2>/dev/null)
+# 2026-10-12 batch2: put each snapshotted media-volume device back (AudioService is up again after the zygote restart)
+mv_restore
 
 # Give Android its Wi-Fi back (pairs with `svc wifi disable` at session start).
 if [ -f "$T/.wifi-svc-disabled" ]; then
@@ -739,9 +1281,40 @@ if [ -f "$T/.wifi-svc-disabled" ]; then
 	rm -f "$T/.wifi-svc-disabled"
 	log "supervisor: svc wifi enable done after ${bw}s wait + $wt retries (wifi_on=$(runcon u:r:shell:s0 /system/bin/settings get global wifi_on 2>/dev/null))"
 fi
+# 2026-10-12 batch2 item 13: give Bluetooth back (audio_heal turns it off once, after the zygote restart, when it had to bounce it).
+if [ -f "$T/.fedora-bt-cycled" ]; then
+	bw=0
+	while [ "$bw" -lt 90 ] && [ "$(getprop sys.boot_completed)" != "1" ]; do sleep 1; bw=$((bw + 1)); done
+	bt=0
+	while [ "$bt" -lt 6 ]; do
+		sleep 3
+		timeout -s KILL 20 runcon u:r:shell:s0 /system/bin/cmd bluetooth_manager enable >/dev/null 2>&1
+		sleep 3
+		[ "$(runcon_shell settings get global bluetooth_on 2>/dev/null)" = 1 ] && break
+		bt=$((bt + 1))
+	done
+	if [ "$(runcon_shell settings get global bluetooth_on 2>/dev/null)" = 1 ]; then rm -f "$T/.fedora-bt-cycled"; log "supervisor: Bluetooth re-enabled (bluetooth_on=1) after $bt retries"; else log "supervisor: WARNING Bluetooth still off after $bt retries; flag $T/.fedora-bt-cycled kept (run: cmd bluetooth_manager enable)"; fi
+fi
+# 2026-10-12 batch2b item 2: re-apply the BT slot once the buds are active again (their AVRCP volume overwrote the restore)
+mv_late
 # Pogo ghost fallback (audit 2026-09-27): if the SF-running branch above was skipped (no sfsentinel, or SF not back),
 # remove it here at the very end, after restore/settings/Wi-Fi — never earlier in cleanup, where SF is still stopped
 # and removing it with the real keyboard detached would re-create the config change it exists to prevent.
 # Input hide fallback, same reasoning; before the ghost so a keyboard re-attached mid-session is re-announced first.
-[ -n "$IHON" ] && { sh "$T/input-hide.sh" off; log "supervisor: input hide off (end of supervisor; $(tail -1 "$T/input-hide.log" 2>/dev/null))"; }
-[ -n "$PGPID" ] && { kill "$PGPID" 2>/dev/null; sleep 1; kill -9 "$PGPID" 2>/dev/null; log "supervisor: pogo ghost removed (end of supervisor)"; }
+# audit: never with SF down (that is the one thing the ghost exists to prevent) - if SF did not come back, leave them;
+# the ghost removes itself when this supervisor exits and the input-hide watcher turns itself off when its owner dies.
+if [ "$(getprop init.svc.surfaceflinger)" = "running" ]; then
+	[ -n "$IHON" ] && { sh "$T/input-hide.sh" off; log "supervisor: input hide off (end of supervisor; $(tail -1 "$T/input-hide.log" 2>/dev/null))"; }
+	[ -n "$PGPID" ] && { kill "$PGPID" 2>/dev/null; sleep 1; kill -9 "$PGPID" 2>/dev/null; log "supervisor: pogo ghost removed (end of supervisor)"; }
+else
+	log "supervisor: SurfaceFlinger not running at the end — leaving the pogo ghost / input hide to remove themselves"
+fi
+
+# Failed final verification must retain automatic recovery after this supervisor exits.
+if [ ! -e "$T/.fedora-session-ime" ] && [ ! -e "$T/.fedora-android-settings" ]; then
+    kill -9 "$WPID" 2>/dev/null
+    rm -f "$PH"
+    log "supervisor: recovery snapshots clear; watchdog dismissed"
+else
+    log "supervisor: recovery pending; snapshots and watchdog retained"
+fi

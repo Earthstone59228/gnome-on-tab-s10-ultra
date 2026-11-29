@@ -15,14 +15,17 @@
 #   6. start surfaceflinger (runcon), poll running <=15s
 #   7. stop bootanim (runcon) — SF start always drags it in
 #
-# Exit 0 = fully restored. Exit 1 = aborted before touching HWC/SF (device
-# left in whatever state it was — safe to retry or reboot). Never exits
-# non-zero AFTER starting HWC, since bootanim-clear failure is not fatal.
+# Exit 0 = fully restored (real SurfaceFlinger confirmed running). Exit 1 = aborted before touching
+# HWC/SF, OR HWC/SF failed to come up (device left in whatever state it was — safe to retry or reboot).
+# On a failed SF start the sfsentinel placeholder, wake lock and Android-settings snapshot are KEPT so a
+# retry still has its fallback (audit F03). A failed bootanim-clear is not fatal.
 
 R=/data/fedora
 T=/data/local/tmp
 LOG=$T/fedora-session.log
 log() { echo "$(date) restore: $*" >>"$LOG"; }
+# pkill -x does not match sfsentinel on this Android (returns 1 with the process alive); kill by pid instead
+kill_sentinel() { for _sp in $(pidof sfsentinel 2>/dev/null); do kill -9 "$_sp" 2>/dev/null; done; }
 
 # F12: retry-until-gone pkill loop. pkill rc: 0=matched(retry), 1=none
 # left(done), 124=timeout(retry). Max 5 rounds, then give up and continue —
@@ -81,9 +84,11 @@ sweep_session_domain() {
 	return $hit
 }
 
+# NOTE (audit F01): this function must NOT touch the variables of the master-free loop below (it used to
+# share "round" with it and reset the escalation counter on every call) — keep its counter private.
 kill_compositors() {
-	round=0
-	while [ "$round" -lt 5 ]; do
+	kc_round=0
+	while [ "$kc_round" -lt 5 ]; do
 		any=0
 	for p in firefox ffmpeg wireplumber pipewire-pulse pipewire parec pacat NetworkManager wpa_supplicant iio-sensor-proxy upowerd seatd gnome-shell gnome-shell-bin mutter labwc foot udevd python3 dbus-daemon; do
 			chroot_kill "$p"
@@ -93,7 +98,7 @@ kill_compositors() {
 		done
 		sweep_session_domain && any=1
 		[ "$any" = 0 ] && return 0
-		round=$((round + 1))
+		kc_round=$((kc_round + 1))
 		sleep 1
 	done
 	log "kill_compositors: gave up after 5 rounds — survivors may remain, proceeding to master check anyway"
@@ -171,11 +176,20 @@ kill_card_holders() {
 	return $hit
 }
 
+# audit (2026-10-03): if real SurfaceFlinger AND HWC are both still running, the Android display path was never taken
+# down (e.g. the watchdog killed a supervisor that hung during bring-up). HWC holds DRM master then, so the master
+# check below could never pass; there is nothing to restart, so go straight to the settings/wake-lock tail.
+if [ "$(getprop init.svc.surfaceflinger)" = running ] && [ "$(getprop init.svc.vendor.hwcomposer-3-2)" = running ]; then
+	log "SurfaceFlinger and HWC are still running — display path never went down; skipping master check / HWC / SF restart"
+else
 # F11: master-free check. Never touch HWC/SF while master is held.
+# Monotonic seconds (CLOCK_BOOTTIME-ish /proc/uptime), immune to wall-clock steps.
+mono() { read -r _up _ </proc/uptime; echo "${_up%%.*}"; }
 master_free=0
 round=0
 total=0
-while [ "$round" -lt 4 ]; do
+master_deadline=$(( $(mono) + 240 ))   # hard cap independent of the round counter (audit F01)
+while [ "$round" -lt 4 ] && [ "$(mono)" -lt "$master_deadline" ]; do
 	elapsed=0
 	while [ "$elapsed" -lt 15 ]; do
 		if chroot "$R" /usr/local/bin/mastercheck >>"$LOG" 2>&1; then
@@ -189,12 +203,19 @@ while [ "$round" -lt 4 ]; do
 	[ "$master_free" = 1 ] && break
 	round=$((round + 1))
 	[ "$round" -lt 4 ] || break
+	[ "$(mono)" -lt "$master_deadline" ] || break
 	log "master still held after ${total}s — escalation round $round: kill chroot card0 holders + compositors"
+	if [ "$(getprop init.svc.surfaceflinger)" != running ] && [ "$(getprop init.svc.vendor.hwcomposer-3-2)" = running ]; then
+		# HWC holds master while SF is down only after a failed SF start; never stop HWC while SF is up
+		log "SurfaceFlinger is down but HWC still holds the display — stopping HWC before the next master check"
+		runcon u:r:shell:s0 /system/bin/stop vendor.hwcomposer-3-2
+		sleep 3
+	fi
 	kill_card_holders
 	kill_compositors
 done
 if [ "$master_free" != 1 ]; then
-	log "ABORT: master held after ${total}s and 3 escalation rounds. HWC/SF NOT started. (The supervisor retries" \
+	log "ABORT: master held after ${total}s and $((round - 1)) escalation round(s). HWC/SF NOT started. (The supervisor retries" \
 		"this restore; hardware fallback: hold POWER + VOLUME DOWN ~10 s to force-restart the tablet.)"
 	echo "restore ABORTED: DRM master held — see $LOG; force-restart = POWER + VOL DOWN ~10 s" >&2
 	exit 1
@@ -228,24 +249,36 @@ log "vendor.hwcomposer-3-2 running (attempt $attempt, ${elapsed}s)"
 
 sleep 3
 
-runcon u:r:shell:s0 /system/bin/start surfaceflinger
-elapsed=0
 sf_up=0
-while [ "$elapsed" -lt 15 ]; do
-	state=$(getprop init.svc.surfaceflinger)
-	if [ "$state" = "running" ]; then
-		sf_up=1
-		break
-	fi
-	sleep 1
-	elapsed=$((elapsed + 1))
+for sf_attempt in 1 2 3; do
+	runcon u:r:shell:s0 /system/bin/start surfaceflinger
+	elapsed=0
+	while [ "$elapsed" -lt 15 ]; do
+		if [ "$(getprop init.svc.surfaceflinger)" = "running" ]; then
+			sf_up=1
+			break
+		fi
+		sleep 1
+		elapsed=$((elapsed + 1))
+	done
+	[ "$sf_up" = 1 ] && break
+	log "surfaceflinger not running after ${elapsed}s (attempt $sf_attempt/3, state=$(getprop init.svc.surfaceflinger)) — stop + retry"
+	runcon u:r:shell:s0 /system/bin/stop surfaceflinger
+	sleep 2
 done
 if [ "$sf_up" = 1 ]; then
 	log "surfaceflinger running (${elapsed}s)"
 else
-	log "WARNING: surfaceflinger not confirmed running after ${elapsed}s — clearing bootanim anyway, check device"
+	# audit F03: do NOT dismiss the sfsentinel placeholder, release the wake lock or restore settings, and do
+	# NOT report success — the supervisor retries (each retry restarts HWC/SF), and the placeholder keeps
+	# system_server from wedging on the missing SurfaceFlinger names meanwhile.
+	log "ABORT: surfaceflinger not running after 3 attempts (state=$(getprop init.svc.surfaceflinger)) — sfsentinel placeholder, wake lock and settings snapshot KEPT; stopping HWC so a retry can take DRM master again; rc=1"
+	runcon u:r:shell:s0 /system/bin/stop vendor.hwcomposer-3-2
+	echo "restore INCOMPLETE: surfaceflinger did not start — see $LOG; force-restart = POWER + VOL DOWN ~10 s" >&2
+	exit 1
 fi
 
+fi
 # SfSentinel handoff (2026-09-20 root-loss fix): while SF was stopped, the
 # session supervisor's sfsentinel placeholder owned the "SurfaceFlinger" /
 # "SurfaceFlingerAIDL" servicemanager names, so system_server's
@@ -254,8 +287,12 @@ fi
 # SF's addService OVERWRITES a placeholder registration, so the correct order
 # is: confirm real SF is up FIRST, then kill the placeholder. Killing it
 # earlier would reopen the wedge window during HWC/SF startup.
-timeout 2 pkill -9 -x sfsentinel 2>/dev/null
-log "sfsentinel placeholder dismissed (real SF owns its names again)"
+kill_sentinel
+if [ -n "$(pidof sfsentinel 2>/dev/null)" ]; then
+	log "WARNING: sfsentinel placeholder still alive after kill (real SF owns its names regardless)"
+else
+	log "sfsentinel placeholder dismissed (real SF owns its names again)"
+fi
 
 # 2026-09-25: drop the policy rule the Fedora session adds (gnome-peripherals.sh) so Android
 # routing is exactly as before; bounded loop, "ip rule del" fails once none are left.
@@ -275,6 +312,12 @@ rm -f "$R/tmp/.fedora-panic"
 runcon u:r:shell:s0 /system/bin/cmd power set-wakelock release FULL_WAKE_LOCK >/dev/null 2>&1
 runcon u:r:shell:s0 /system/bin/cmd power suppress-ambient-display fedora-session false >/dev/null 2>&1
 log "session wakelock released, AOD suppression lifted"
+# 2026-11-14 (owner-approved): if the session ended while Bluetooth was in Linux mode (btd owning
+# /dev/stpbt), hand the chip back to Android. Only runs when a bt-mode snapshot exists; bounded; non-fatal.
+if [ -f "$R/var/lib/btd/android-snapshot.json" ]; then
+	timeout 40 chroot "$R" /usr/bin/env PATH=/usr/bin:/usr/sbin:/bin /usr/local/lib/btd/bt-mode android --no-wait >>"$LOG" 2>&1
+	log "bt-mode android rc=$?"
+fi
 # 2026-11-29: SSH must not outlive GNOME unless it is enabled, loopback-only, and keys-only (fedora-ssh.sh).
 if [ -f "$T/fedora-ssh.sh" ]; then
 	_ssh=$(sh "$T/fedora-ssh.sh" enforce 2>&1 | tr '\n' ' ')

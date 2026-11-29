@@ -1,8 +1,8 @@
 #!/system/bin/sh
 # Fedora Phase-0 session (re)entry — gts10u (SM-X926B).
-# Run from an already-rooted shell: sh /data/local/tmp/fedora-enter.sh
+# Run via the exploit root: root -c 'sh /data/local/tmp/fedora-enter.sh'
 # Safe to re-run: every step is idempotent.
-# Requires: active root access and a /data/fedora rootfs (persistent on /data).
+# Requires: root live (reroot.sh), /data/fedora rootfs (persistent on /data).
 R=/data/fedora
 T=/data/local/tmp
 
@@ -15,6 +15,22 @@ else
 fi
 
 # 2. chroot mounts (guard against stacked duplicates)
+# Path A needs a clean entry; session teardown retains the existing sub-mounts.
+# The exact-root check also covers Toybox mountpoint missing same-filesystem binds.
+if ! mountpoint -q "$R" && ! grep -q " $R/" /proc/mounts && ! grep -q " $R " /proc/mounts; then
+  if mount --bind "$R" "$R"; then
+    if mount -o remount,bind,suid,dev "$R"; then
+      echo "Path A enabled: suid,dev root bind"
+    else
+      echo "Path A failed: suid remount; continuing with old behaviour"
+      umount "$R" || echo "Path A: failed bind retained; continuing"
+    fi
+  else
+    echo "Path A failed: self-bind; continuing with old behaviour"
+  fi
+else
+  echo "Path A deferred: sub-mounts present"
+fi
 mkdir -p "$R/dev/pts" "$R/proc" "$R/sys" "$R/run"
 grep -q " $R/dev " /proc/mounts || mount -o bind /dev "$R/dev"
 grep -q " $R/dev/pts " /proc/mounts || mount -o bind /dev/pts "$R/dev/pts"
@@ -60,6 +76,21 @@ fi
 
 # Upgrade cleanup (2026-11-29): earlier installs shipped a recovery-code unlock for the GNOME lock screen.
 rm -f "$T/fedora-unlock.sh"
+
+# 3b. Orphaned IME snapshot auto-recovery (2026-10-28): a reboot with a GNOME session
+#     live (crash or manual reboot) leaves the .fedora-session-ime snapshot pending, and
+#     the session prereq then refuses every chord until someone runs the restore by hand.
+#     If the snapshot exists AND no session supervisor is running, the pending restore can
+#     never happen on its own — run it now. The restore is fail-closed (it verifies binding
+#     and values, retains the snapshot on any mismatch), so a wrong guess just defers.
+if [ -e "$T/.fedora-session-ime" ] && ! pgrep -f "^(/system/bin/)?sh $T/fedora-session-gnome-shell[.]sh" >/dev/null 2>&1; then
+  if timeout -k 2 60 sh "$T/fedora-session-ime.sh" restore \
+     && timeout -k 2 60 sh "$T/fedora-session-ime.sh" restore final; then
+    echo "IME auto-recovery: orphaned snapshot restored + cleared (session was not running)"
+  else
+    echo "IME auto-recovery: restore deferred/failed — snapshot left pending (fail-closed)" >&2
+  fi
+fi
 
 # 4. GNOME switcher (2026-09-27): VOL UP, DOWN, UP, DOWN within 2 s in unlocked Android starts the GNOME session.
 #    Single instance; opt-out: touch /data/local/tmp/no-gnome-switcher

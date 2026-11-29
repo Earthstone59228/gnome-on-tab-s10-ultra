@@ -23,6 +23,10 @@ if pgrep -x pulseaudio >/dev/null; then
 	pkill -9 -x pulseaudio
 	sleep 1
 fi
+# 2026-11-14: stale pulseaudio pid file (PID reused by an Android thread => pa_pid_file_create fails forever)
+if ! pgrep -x pulseaudio >/dev/null; then
+	rm -f "$HOME"/.config/pulse/*-runtime/pid "$HOME"/.config/pulse/*-runtime/native 2>/dev/null
+fi
 touch "$STAMP"
 echo "$(date) starting start-audio-bridge.sh" >> "$HOME/.fedora-audio-bridge.log"
 exec bash "$HOME/start-audio-bridge.sh" >> "$HOME/.fedora-audio-bridge.log" 2>&1

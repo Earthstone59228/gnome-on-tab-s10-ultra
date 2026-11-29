@@ -109,7 +109,7 @@ while [ -z "$SUP" ] || kill -0 "$SUP" 2>/dev/null; do
 		esac
 		rm -f "$Q/$id.tmp"; printf '%s\n' "$out" > "$Q/$id.tmp" && mv -f "$Q/$id.tmp" "$Q/$id.rsp"
 	done
-	sleep 0.5
+	sleep 1     # 2026-10-04 power: was 0.5 (two forks/s for the whole session); a BT/camera request now waits <= 1 s
 done
 cam_stop   # supervisor gone: never leave the camera running
 mic_stop   # ... nor the microphone

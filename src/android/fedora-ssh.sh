@@ -53,7 +53,9 @@ proc_root() {
 chroot_sshd_pids() {
 	for d in /proc/[0-9]*; do
 		p=${d#/proc/}
-		c=$(cat "$d/comm" 2>/dev/null)
+		# shell builtin on purpose: one fork per process made each check take ~28 s on the tablet
+		c=
+		{ read -r c <"$d/comm"; } 2>/dev/null
 		case "$c" in
 		sshd) ;;
 		sshd-session | sshd-auth) [ "$1" = all ] || continue ;;
