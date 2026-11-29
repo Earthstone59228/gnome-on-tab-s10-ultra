@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# Session RAM trim (user request 2026-10-08, audited plan: fedora-native/24-android-ram-plan-2026-10-08.md).
+# Session RAM trim (user request 2026-10-08).
 # While a Fedora session runs: stop Secure Folder (user 150) and disable four Samsung background apps.
 # Everything is handed back in the post-zygote `restore final` pass, when SurfaceFlinger is up again.
 # Called from fedora-android-settings.sh (save / restore [final]); ALWAYS non-fatal for the caller.

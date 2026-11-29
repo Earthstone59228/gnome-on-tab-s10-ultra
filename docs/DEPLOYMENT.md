@@ -28,6 +28,7 @@ No vendor binaries or entire Fedora filesystem are bundled. The tested firmware 
 | --- | --- | --- |
 | `src/native/defex_off.c`, `src/native/Makefile` | `/data/local/tmp/defex_off.ko` | Matching Samsung kernel build tree |
 | `src/native/sfsentinel.c` | `/data/local/tmp/sfsentinel` | Android NDK and device-matched binder libraries |
+| `src/native/runas.c` | `/data/local/tmp/runas` | Static aarch64 build |
 | `src/native/mastercheck.c` | `/data/fedora/usr/local/bin/mastercheck` | Fedora aarch64 |
 | `src/native/gnome_gbm_shim.c` | `/data/fedora/usr/local/lib/gnome_gbm_shim.so` | Fedora aarch64 plus Android/DRM/EGL headers |
 | `src/native/outline-atomics-shim.c` | `/data/fedora/usr/local/lib/liboutline-atomics-shim.so` | aarch64 Clang with `-mno-outline-atomics` |
@@ -70,11 +71,12 @@ The unprivileged session (`/usr/local/etc/session-nonroot`) needs the `tab` user
 
 The supervisor depends on helpers in `/data/local/tmp`: `fedora-session-ime.sh` (swaps Android's keyboard for an inert one while GNOME owns the display), `fedora-android-ram.sh` (stops Secure Folder and four Samsung background apps for the session; opt out with `/data/local/tmp/no-android-ram-hook`), `audio-watchdog2.sh`, `fedora-gnome-display.sh`, `session-dp-hotplug.sh` and `dp-hotplug-enable.sh`.
 
-These inputs are used on the tested tablet but are not in this repository:
+Two of these inputs are built from this repository:
 
-- The Android input-method app `org.fedora.sessionime`, with the service `.InertIme`. The session does not start without it.
-- `/data/local/tmp/runas`, a static helper that posts the "session is starting" notifications as the shell user. Without it the notifications fail silently.
-- Two optional hooks the scripts skip when absent: `ramblast.sh` and `mullvad-down.sh`.
+- The Android input-method app `org.fedora.sessionime`, with the service `.InertIme`. The session does not start without it. Build it on the host with `IME_KS_PASS=<passphrase> bash src/inert-ime/build.sh` (Android SDK platform 36, build-tools 36.0.0, and a JDK). The script creates a local signing key under `src/inert-ime/private/`; keep it out of git. Install `src/inert-ime/build/fedora-session-inert-ime.apk` for user 0.
+- `/data/local/tmp/runas`, built from `src/native/runas.c`. It posts the "session is starting" notifications as the shell user. Without it the notifications fail silently.
+
+Two optional hooks are not included, and the scripts skip them when absent: `ramblast.sh` and `mullvad-down.sh`.
 
 The launcher refuses to start a session unless `/data/local/tmp/.fedora-ime-runtime-admitted` exists and every SHA-256 hash in it matches. Create it as root after installing the files, and again whenever one of them changes:
 

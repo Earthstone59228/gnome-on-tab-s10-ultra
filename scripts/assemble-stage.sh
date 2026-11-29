@@ -13,6 +13,7 @@ if [ -d "$stage" ] && [ -n "$(find "$stage" -mindepth 1 -print -quit)" ]; then
 fi
 mkdir -p "$stage/android/data/local/tmp" \
   "$stage/fedora/root" "$stage/fedora/usr/local/bin" \
+  "$stage/fedora/usr/local/sbin" \
   "$stage/fedora/usr/local/etc" "$stage/fedora/usr/local/share/gnome-shell-fixes" \
   "$stage/fedora/usr/local/share/gnome-shell/extensions" \
   "$stage/fedora/usr/local/share/applications" \
@@ -45,6 +46,7 @@ cp -p "$repo/src/fedora/gnome-shell-session-runner.sh" \
 for source in "$repo"/src/fedora/*; do
   case "${source##*/}" in
     gnome-shell-session-runner.sh|gnome-peripherals.sh|pkexec-chroot-wrapper.sh) ;;
+    fedora-usb-hotplug.py) cp -p "$source" "$stage/fedora/usr/local/sbin/" ;;
     *) cp -p "$source" "$stage/fedora/usr/local/bin/" ;;
   esac
 done
