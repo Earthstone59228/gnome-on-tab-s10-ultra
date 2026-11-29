@@ -28,7 +28,7 @@ mkdir -p "$stage/android/data/local/tmp" \
 android_files=(
   android-bridge.sh fedora-enter.sh fedora-session-gnome-shell.sh
   fedora-restore.sh fedora-android-settings.sh
-  gnome-switcher.sh input-hide.sh usb-watch.sh
+  gnome-switcher.sh input-hide.sh usb-watch.sh fedora-ssh.sh
 )
 for name in "${android_files[@]}"; do
   cp -p "$repo/src/android/$name" "$stage/android/data/local/tmp/$name"
@@ -69,6 +69,7 @@ cp -a "$repo"/src/libexec/. "$stage/fedora/usr/local/libexec/"
 cp -p "$repo/config/dbus/session-local.conf" "$stage/fedora/etc/dbus-1/"
 cp -p "$repo/config/dbus/tab-nonroot.conf" "$stage/fedora/etc/dbus-1/system.d/"
 cp -p "$repo"/config/udev/*.rules "$stage/fedora/etc/udev/rules.d/"
+cp -p "$repo/config/ssh/sshd_config.fedora-tab" "$stage/fedora/etc/ssh/"
 cp -p "$repo"/integration/desktop/*.desktop \
   "$stage/fedora/usr/local/share/applications/"
 cp -p "$repo/integration/org.gnome.ScreenSaver.service" \

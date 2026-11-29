@@ -74,6 +74,20 @@ The password is the only way to unlock. Upstream GNOME Shell lets any session-bu
 
 Upgrading from an earlier install: older builds shipped a recovery-code unlock (`fake-gdm-recovery`, `/etc/fake-gdm/recovery`, `/data/local/tmp/fedora-unlock.sh`). The runner and `fedora-enter.sh` delete these files on every start. Restart the whole session after upgrading (Power Off, then start GNOME again). Log Out restarts only GNOME Shell and keeps the old runner environment.
 
+## SSH
+
+SSH is off by default. `fedora-enter.sh` calls `fedora-ssh.sh start`, which starts sshd only when `/data/local/tmp/fedora-ssh-enable` exists. sshd then reads only `/etc/ssh/sshd_config.fedora-tab` (from `config/ssh`): it listens on 127.0.0.1:22, accepts public keys only, and refuses passwords. That file does not include the stock `sshd_config`, because sshd adds `ListenAddress` values from every file it reads. Keys go in `/etc/ssh/authorized_keys/<user>` or the user's `~/.ssh/authorized_keys`.
+
+The laptop reaches it through adb:
+
+```sh
+adb shell su -c 'touch /data/local/tmp/fedora-ssh-enable && sh /data/local/tmp/fedora-ssh.sh start'
+adb forward tcp:2222 tcp:22
+ssh -p 2222 <user>@localhost
+```
+
+When the flag is absent, `fedora-ssh.sh start` stops any sshd running in the chroot, including an older listener on all addresses. `fedora-restore.sh` runs `fedora-ssh.sh enforce` at the end of every session: it never starts sshd, and it stops sshd when SSH is disabled or the listener is not the strict loopback one. To turn SSH off, remove the flag and run `sh /data/local/tmp/fedora-ssh.sh stop`. Stopping also ends open SSH logins.
+
 ## Check and launch
 
 Before launching, check `sh -n` on the Android shell files and `bash -n` on the Fedora shell files. Check that the device copy and host source hashes match, and that `/data/fedora/usr/local/lib/gnome_gbm_shim.so`, `/data/fedora/usr/local/bin/fake_logind.py`, `/data/local/tmp/sfsentinel`, `/data/fedora/usr/local/bin/mastercheck`, and executable `/data/local/tmp/fedora-restore.sh` exist. The launcher checks several of these prerequisites before it stops Android's display service.

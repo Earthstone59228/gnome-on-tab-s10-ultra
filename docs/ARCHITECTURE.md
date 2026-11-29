@@ -19,7 +19,7 @@ flowchart TD
     C --> K[Restore HWC and SurfaceFlinger on exit]
 ```
 
-`src/android/fedora-enter.sh` mounts Android's `/dev`, `/proc`, `/sys`, binderfs, and a private `/run` into the Fedora rootfs. It also starts SSH and the optional volume-key switcher. The supervisor in `src/android/fedora-session-gnome-shell.sh` checks prerequisites, starts a separate watchdog, handles Android services, and launches the Fedora runner. `src/android/fedora-restore.sh` is the shared restore path. These scripts are a unit: starting GNOME without the supervisor would skip the recovery path.
+`src/android/fedora-enter.sh` mounts Android's `/dev`, `/proc`, `/sys`, binderfs, and a private `/run` into the Fedora rootfs. It also starts the optional volume-key switcher and, only when `/data/local/tmp/fedora-ssh-enable` exists, SSH on 127.0.0.1 with key authentication (`src/android/fedora-ssh.sh`). The supervisor in `src/android/fedora-session-gnome-shell.sh` checks prerequisites, starts a separate watchdog, handles Android services, and launches the Fedora runner. `src/android/fedora-restore.sh` is the shared restore path. These scripts are a unit: starting GNOME without the supervisor would skip the recovery path.
 
 The runner in `src/fedora/gnome-shell-session-runner.sh` starts a private session bus, `fake_logind.py`, GNOME services, and the compositor. There is no systemd PID 1 or real logind in the chroot. Mutter gets its session and device file descriptors through the stand-in logind. A private udev setup and `input_janitor.py` keep GNOME's input devices available without handing touch events to Android while SurfaceFlinger is stopped. `panic_chord.py` supplies the volume-key exit path.
 

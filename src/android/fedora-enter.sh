@@ -49,15 +49,14 @@ mkdir -p "$R/dev/binderfs"
 grep -q " $R/dev/binderfs " /proc/mounts || mount -o bind /dev/binderfs "$R/dev/binderfs"
 echo "mounts: $(grep -c " $R/" /proc/mounts) fedora entries"
 
-# 3. sshd (port 22 = :0016 in /proc/net/tcp hex)
-mkdir -p "$R/run/sshd"
-if grep -q ":0016 " /proc/net/tcp /proc/net/tcp6 2>/dev/null; then
-  echo "sshd: already listening on :22"
+# 3. sshd: opt-in only (2026-11-29). fedora-ssh.sh starts it when $T/fedora-ssh-enable exists, with
+#    /etc/ssh/sshd_config.fedora-tab: 127.0.0.1:22 only, keys only. Without the flag it stops any chroot sshd, so an
+#    upgrade also shuts down an old listener on all addresses. Access: adb forward tcp:2222 tcp:22, then ssh -p 2222.
+if [ -f "$T/fedora-ssh.sh" ]; then
+  sh "$T/fedora-ssh.sh" start
 else
-  chroot "$R" /usr/sbin/sshd && echo "sshd: started on :22"
+  echo "sshd: not started ($T/fedora-ssh.sh is missing)"
 fi
-
-echo "access: adb forward tcp:2222 tcp:22 && ssh -p 2222 root@localhost (key auth)"
 
 # Upgrade cleanup (2026-11-29): earlier installs shipped a recovery-code unlock for the GNOME lock screen.
 rm -f "$T/fedora-unlock.sh"

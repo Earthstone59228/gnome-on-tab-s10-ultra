@@ -68,7 +68,8 @@ chroot_kill() {
 # Leftovers the name list cannot know about (e.g. gvfs's wsdd, found alive under
 # Android on 2026-09-25): every process that runs in the session's SELinux domain
 # (the supervisor launches the runner as u:r:untrusted_app:s0) AND is rooted in the
-# chroot. sshd from fedora-enter.sh runs as u:r:kernel:s0, so it survives; Termux
+# chroot. sshd from fedora-enter.sh runs as u:r:kernel:s0, so this sweep skips it (fedora-ssh.sh enforce,
+# near the end, stops it when SSH is disabled or not the strict loopback one); Termux
 # apps are untrusted_app but not chrooted, so they survive too.
 sweep_session_domain() {
 	hit=1
@@ -274,5 +275,10 @@ rm -f "$R/tmp/.fedora-panic"
 runcon u:r:shell:s0 /system/bin/cmd power set-wakelock release FULL_WAKE_LOCK >/dev/null 2>&1
 runcon u:r:shell:s0 /system/bin/cmd power suppress-ambient-display fedora-session false >/dev/null 2>&1
 log "session wakelock released, AOD suppression lifted"
+# 2026-11-29: SSH must not outlive GNOME unless it is enabled, loopback-only, and keys-only (fedora-ssh.sh).
+if [ -f "$T/fedora-ssh.sh" ]; then
+	_ssh=$(sh "$T/fedora-ssh.sh" enforce 2>&1 | tr '\n' ' ')
+	[ -n "$_ssh" ] && log "$_ssh"
+fi
 log "=== restore complete (bootanim cleared) ==="
 exit 0
